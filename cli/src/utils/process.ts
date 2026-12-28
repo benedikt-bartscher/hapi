@@ -461,21 +461,22 @@ export function collectProcessTreePids(pid: number): number[] | 'scan_failed' {
 }
 
 /** Whether a detached child that has exited left processes running, such as its agent. */
-export function hasLeftoverProcesses(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 1) return false;
+export function probeLeftoverProcesses(pid: number): 'none' | 'left' | 'unknown' {
+  if (!Number.isInteger(pid) || pid <= 1) return 'none';
   if (isWindows()) {
     const processes = listWindowsProcesses();
+    if (!processes) return 'unknown';
     // Windows reuses a PID even if children of its last owner are still running.
-    const ownerSince = processes?.find((running) => running.pid === pid)?.startMarker;
-    return !processes || processes.some(({ parentPid, startMarker }) => parentPid === pid
-      && !(ownerSince && startMarker && startMarker >= ownerSince));
+    const ownerSince = processes.find((running) => running.pid === pid)?.startMarker;
+    return processes.some(({ parentPid, startMarker }) => parentPid === pid
+      && !(ownerSince && startMarker && startMarker >= ownerSince)) ? 'left' : 'none';
   }
   // A detached child leads its own process group.
   try {
     process.kill(-pid, 0);
-    return true;
+    return 'left';
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
+    return (error as NodeJS.ErrnoException).code === 'EPERM' ? 'left' : 'none';
   }
 }
 
@@ -583,17 +584,17 @@ const START_TIME_PRECISION_MS = 2000;
  * left alone, and so is everything on Windows.
  *
  * Commands run in groups of their own. Once their parent is gone, only the
- * `leftovers` that an earlier attempt passed to `remember` lead to them.
+ * `leftovers` that an earlier attempt noted down lead to them.
  */
 export async function stopLeftoverProcesses(
   pid: number,
-  child: { aliveAt: number; sessionIds: string[]; leftovers?: LeftoverProcess[] },
-  remember?: (leftovers: LeftoverProcess[]) => void
+  child: { aliveAt: number; sessionIds: string[] },
+  leftovers: { read: () => LeftoverProcess[]; write: (found: LeftoverProcess[]) => void }
 ): Promise<boolean> {
-  let known = new Map(child.leftovers);
-  if (known.size === 0 && !hasLeftoverProcesses(pid)) return true;
+  if (probeLeftoverProcesses(pid) === 'none' && leftovers.read().length === 0) return true;
   if (isWindows()) return false;
 
+  let known = new Map<number, number>();
   const isInSession = (running: RunningProcess) => child.sessionIds.includes(readSessionId(running.pid) ?? '');
   // On Linux, setting the clock changes the start times of running processes.
   const isKnown = (running: RunningProcess) => known.get(running.pid) === running.startedAt
@@ -606,6 +607,8 @@ export async function stopLeftoverProcesses(
     // Listed anew before every signal: by now, a PID may be somebody else's.
     const processes = listRunningProcesses();
     if (!processes) return false;
+    // Only read now: whoever else stops them notes them down before it signals.
+    known = new Map([...known, ...leftovers.read()]);
     const group = processes.filter(({ groupId }) => groupId === pid);
     const hasNewLeader = group.some((running) => running.pid === pid);
     const isGroupOurs = !hasNewLeader && group.some(isOurs);
@@ -621,7 +624,7 @@ export async function stopLeftoverProcesses(
       if (running.groupId !== pid && !canSignal(running.pid)) left.delete(running);
     }
     known = new Map([...left].map((running) => [running.pid, running.startedAt]));
-    remember?.([...known]);
+    leftovers.write([...known]);
     if (left.size === 0) return true;
     if (!signal) break;
     for (const running of left) {
