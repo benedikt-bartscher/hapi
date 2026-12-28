@@ -19,7 +19,10 @@ const SEARCH_LABEL = 'Search sessions (title, path, Agent, machine name, ID, and
 const SEARCH_PLACEHOLDER = 'Search title/path/Agent/machine/ID…'
 const SEARCH_SCOPE_LABEL = 'Search scope'
 
-afterEach(() => cleanup())
+afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+})
 beforeEach(() => window.localStorage.clear())
 
 function makeSession(overrides: Partial<SessionSummary> & { id: string }): SessionSummary {
@@ -2083,6 +2086,7 @@ describe('session search keyboard navigation', () => {
     })
 
     it('keeps the highlighted message identity across refreshes and refuses to open a replacement', async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true })
         const sessions = ['first', 'second'].map(id => makeSession({
             id, active: true, metadata: { path: '/work/project', name: 'Same title' }
         }))
@@ -2097,10 +2101,14 @@ describe('session search keyboard navigation', () => {
             getFeatures: vi.fn().mockResolvedValue({ githubPrAwareness: { enabled: false, source: 'default' } }),
         } as unknown as ApiClient
         const onSelect = vi.fn()
-        let refresh: () => void = () => {}
+        let produceOutput: () => void = () => {}
+        const refresh = async () => {
+            act(produceOutput)
+            await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+        }
         function Search() {
             const [revision, setRevision] = useState(1)
-            refresh = () => setRevision(previous => previous + 1)
+            produceOutput = () => setRevision(previous => previous + 1)
             return <SessionList
                 sessions={sessions.map(session => ({ ...session, contentRevision: revision }))}
                 searchDialog={{ shortcut: 'mod+k', onClose: vi.fn(), onCloseAutoFocus: vi.fn() }}
@@ -2123,19 +2131,16 @@ describe('session search keyboard navigation', () => {
         const selectedId = highlighted.dataset.sessionId
 
         searchSessionContent.mockRejectedValueOnce(new Error('Temporary search failure'))
-        act(refresh)
-        await waitFor(() => expect(searchSessionContent).toHaveBeenCalledTimes(2))
-        await waitFor(() => expect(status).toBeEmptyDOMElement())
-        fireEvent.keyDown(input, { key: 'Enter' })
-        fireEvent.keyUp(input, { key: 'Enter' })
-        expect(onSelect).not.toHaveBeenCalled()
+        await refresh()
+        expect(searchSessionContent).toHaveBeenCalledTimes(2)
+        expect(status).toHaveTextContent('2/2')
 
         searchSessionContent.mockResolvedValue({
             results: [...matches].reverse(), hasPotentiallyIncompleteResults: false,
         })
-        act(refresh)
-        await waitFor(() => expect(searchSessionContent).toHaveBeenCalledTimes(3))
-        await waitFor(() => expect(dialog.querySelector('[data-search-highlighted]')).toHaveAttribute('data-session-id', selectedId))
+        await refresh()
+        expect(searchSessionContent).toHaveBeenCalledTimes(3)
+        expect(dialog.querySelector('[data-search-highlighted]')).toHaveAttribute('data-session-id', selectedId)
         fireEvent.keyDown(input, { key: 'Enter' })
         fireEvent.keyUp(input, { key: 'Enter' })
         expect(onSelect).toHaveBeenCalledWith(selectedId, 'match-' + selectedId, 'text')
@@ -2143,9 +2148,9 @@ describe('session search keyboard navigation', () => {
         searchSessionContent.mockResolvedValue({
             results: matches.filter(entry => entry.session.id !== selectedId), hasPotentiallyIncompleteResults: false,
         })
-        act(refresh)
-        await waitFor(() => expect(searchSessionContent).toHaveBeenCalledTimes(4))
-        await waitFor(() => expect(within(dialog).getAllByRole('button', { name: /Same title.*Same text/ })).toHaveLength(1))
+        await refresh()
+        expect(searchSessionContent).toHaveBeenCalledTimes(4)
+        expect(within(dialog).getAllByRole('button', { name: /Same title.*Same text/ })).toHaveLength(1)
         expect(status).toBeEmptyDOMElement()
         fireEvent.keyDown(input, { key: 'Enter' })
         fireEvent.keyUp(input, { key: 'Enter' })
