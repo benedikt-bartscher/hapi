@@ -41,9 +41,10 @@ export type SocketServerDeps = {
     onWebappEvent?: (event: SyncEvent) => void
     onSessionAlive?: (payload: { sid: string; time: number; thinking?: boolean; mode?: 'local' | 'remote' }) => void
     onSessionReady?: (payload: { sid: string; time: number }) => void
+    onSessionDisconnected?: (sessionId: string) => void
     onSessionEnd?: (payload: { sid: string; time: number }) => void
     onMachineAlive?: (payload: { machineId: string; time: number; health?: unknown }) => void
-    onSessionChildExited?: (payload: { machineId: string; sid: string; pid: number; processStartMarker?: string; time: number; namespace: string }) => void
+    onSessionChildExited?: (payload: { machineId: string; sid: string; pid: number; processStartMarker?: string; time: number; whileRunnerDown?: boolean; killed?: boolean; namespace: string }) => void
     onBackgroundTasks?: (sessionId: string, tasks: BackgroundTask[]) => void
     onSessionActivity?: (sessionId: string, updatedAt: number) => void
     onAgentProgress?: (sessionId: string, at: number) => void
@@ -132,6 +133,7 @@ export function createSocketServer(deps: SocketServerDeps): {
         terminalRegistry,
         onSessionAlive: deps.onSessionAlive,
         onSessionReady: deps.onSessionReady,
+        onSessionDisconnected: deps.onSessionDisconnected,
         onSessionEnd: deps.onSessionEnd,
         onMachineAlive: deps.onMachineAlive,
         onSessionChildExited: deps.onSessionChildExited,
