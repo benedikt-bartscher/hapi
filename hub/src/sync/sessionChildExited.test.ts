@@ -169,6 +169,42 @@ describe('handleSessionChildExited owner guard', () => {
         }
     })
 
+    it.each([
+        { prompt: 'was sent when it was due', dueIn: 60_000, isSilent: false, status: 'indeterminate', sent: 1, sentAgain: 0 },
+        { prompt: 'was due while the session was silent', dueIn: 60_000, isSilent: true, status: 'queued', sent: 0, sentAgain: 1 },
+        { prompt: 'is not due yet', dueIn: 120_000, isSilent: false, status: 'queued', sent: 0, sentAgain: 0 },
+        { prompt: 'is not due yet and comes from an older hub', dueIn: 120_000, isOld: true, isSilent: false, status: 'queued', sent: 0, sentAgain: 0 }
+    ])('finds a scheduled OpenCode prompt $status after a machine restart if it $prompt', async ({ dueIn, isOld, isSilent, status, sent, sentAgain }) => {
+        const sentPrompts: unknown[] = []
+        const rooms = new Map<string, Set<string>>()
+        const { engine, store } = createEngine(rooms, undefined, sentPrompts)
+        try {
+            registerMachine(engine)
+            const { id } = createOwnedSession(engine, 'offline-exit', { flavor: 'opencode', opencodeSessionId: 'native' })
+            rooms.set(`session:${id}`, new Set(['socket']))
+            markActive(engine, id)
+            const scheduledAt = Date.now() + dueIn
+            if (isOld) store.messages.addMessage(id, { role: 'user', content: { type: 'text', text: 'hello' } }, 'prompt', scheduledAt)
+            else await engine.sendMessage(id, { text: 'hello', localId: 'prompt', scheduledAt })
+            setSystemTime(Date.now() + 61_000)
+            if (!isSilent) markActive(engine, id)
+            engine['expireInactive']()
+            expect(sentPrompts).toHaveLength(sent)
+
+            engine.handleSessionChildExited({
+                machineId: MACHINE, namespace: NAMESPACE, sid: id, pid: PID,
+                processStartMarker: START_MARKER, time: Date.now(), whileRunnerDown: true
+            })
+            expect(store.messages.lookupQueuedMessage(id, 'prompt').status).toBe(status)
+            markActive(engine, id)
+            engine['expireInactive']()
+            expect(sentPrompts).toHaveLength(sent + sentAgain)
+        } finally {
+            setSystemTime()
+            engine.stop()
+        }
+    })
+
     it('holds remote OpenCode input after expiry', () => {
         const { engine, store } = createEngine(new Map())
         try {
@@ -570,19 +606,27 @@ describe('HAPI_CONTINUE_INTERRUPTED_SESSIONS', () => {
         })
     })
 
-    it('holds OpenCode input that a killed session may already have taken', () => {
-        process.env.HAPI_CONTINUE_INTERRUPTED_SESSIONS = '1'
-        const { engine, store } = createEngine(new Map())
+    it.each([
+        { isConnected: true, thinking: true, setting: '1', status: 'indeterminate' },
+        { isConnected: false, thinking: true, setting: '1', status: 'queued' },
+        { isConnected: false, thinking: false, setting: '1', status: 'queued' },
+        { isConnected: true, thinking: true, setting: '0', status: 'indeterminate' },
+        { isConnected: false, thinking: true, setting: '0', status: 'queued' }
+    ])('finds an OpenCode prompt $status after a kill (sent while connected: $isConnected, mid-turn: $thinking, setting: $setting)', async ({ isConnected, thinking, setting, status }) => {
+        process.env.HAPI_CONTINUE_INTERRUPTED_SESSIONS = setting
+        const rooms = new Map<string, Set<string>>()
+        const { engine, store } = createEngine(rooms)
         try {
             registerMachine(engine)
             const { id } = createOwnedSession(engine, 'killed', { flavor: 'opencode', opencodeSessionId: 'native' })
-            markActive(engine, id)
-            store.messages.addMessage(id, { role: 'user', content: { type: 'text', text: 'hello' } }, 'pending')
+            markActive(engine, id, thinking)
+            if (isConnected) rooms.set(`session:${id}`, new Set(['socket']))
+            await engine.sendMessage(id, { text: 'hello', localId: 'prompt' })
             engine.handleSessionChildExited({
                 machineId: MACHINE, namespace: NAMESPACE, sid: id, pid: PID,
                 processStartMarker: START_MARKER, time: Date.now(), killed: true
             })
-            expect(store.messages.lookupQueuedMessage(id, 'pending').status).toBe('indeterminate')
+            expect(store.messages.lookupQueuedMessage(id, 'prompt').status).toBe(status)
         } finally {
             engine.stop()
         }
