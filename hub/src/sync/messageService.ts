@@ -1008,16 +1008,16 @@ export class MessageService {
         const explicit = isObject(metadata) && typeof metadata.translateInput === 'boolean'
             ? metadata.translateInput
             : undefined
-        const mayTranslate = explicit
-            ?? (this.inputTranslation?.available === true && this.readTranslateInputDefault !== undefined)
+        const mayTranslate = this.shouldTranslate(payload)
+            && (explicit ?? this.readTranslateInputDefault !== undefined)
         if (!mayTranslate && !this.translationSendChains.has(sessionId)) {
             return await this.sendMessageNow(sessionId, payload)
         }
 
+        const sentAt = Date.now()
         const previous = this.translationSendChains.get(sessionId) ?? Promise.resolve()
         const run = previous.catch(() => undefined).then(async () => {
-            const translateInput = explicit ?? (mayTranslate && await this.resolveTranslateInputDefault())
-            const translation = translateInput && this.shouldTranslate(payload)
+            const translation = mayTranslate && (explicit ?? await this.resolveTranslateInputDefault())
                 ? await this.inputTranslation!.translate(payload.text, payload.localId ? `${sessionId}:${payload.localId}` : null)
                 : null
             // It may have been merged into another session by now.
@@ -1029,7 +1029,8 @@ export class MessageService {
                 translation?.translated ? { ...payload, text: translation.text } : payload,
                 translation?.translated
                     ? { translatedFrom: translation.original }
-                    : translation?.reason !== undefined ? { translationFailed: true } : undefined
+                    : translation?.reason !== undefined ? { translationFailed: true } : undefined,
+                sentAt
             )
         })
         this.translationSendChains.set(sessionId, run)
@@ -1085,7 +1086,8 @@ export class MessageService {
             scheduledAt?: number | null
             deliveryMode?: MessageDeliveryMode
         },
-        translation?: { translatedFrom: string } | { translationFailed: true }
+        translation?: { translatedFrom: string } | { translationFailed: true },
+        sentAt?: number
     ): Promise<{ actualSessionId: string; createdAt: number; inserted: boolean }> {
         // Defence-in-depth invariant for non-REST callers (Telegram bot, MCP,
         // internal callers).  Attachment paths live under the CLI session's
@@ -1131,7 +1133,8 @@ export class MessageService {
             sessionId,
             content,
             localId,
-            payload.scheduledAt ?? null
+            payload.scheduledAt ?? null,
+            sentAt
         )
         const actualSessionId = inserted.sessionId
         const msg = inserted.message
@@ -1172,8 +1175,6 @@ export class MessageService {
                 }
             }
             this.io.of('/cli').to(`session:${actualSessionId}`).emit('update', update)
-        } else if (inserted.inserted) {
-            this.store.messages.markMessagesHandedOver(actualSessionId, [localId], false)
         }
 
         // Always emit message-received to Web SSE so the floating bar renders.
@@ -1264,7 +1265,7 @@ export class MessageService {
 
     private noteHandedOver(sessionId: string, messages: StoredMessageForDelivery[]): void {
         const localIds = messages.flatMap((msg) => msg.agentDelivered === 0 && msg.localId ? [msg.localId] : [])
-        this.store.messages.markMessagesHandedOver(sessionId, localIds, true)
+        this.store.messages.markMessagesHandedOver(sessionId, localIds)
     }
 
     /** Replay durable immediate prompts whenever their CLI session attaches. */
@@ -1296,7 +1297,7 @@ export class MessageService {
 
     /** Release a completed clear handoff in finalized seq order. */
     releaseDeliverableQueuedMessages(sessionId: string, now: number = Date.now()): number {
-        if (this.store.isOpenCodeClearDeliveryGated(sessionId)) return 0
+        if (this.store.isOpenCodeClearDeliveryGated(sessionId) || !this.canReceivePrompt(sessionId)) return 0
         const queued = this.store.messages.getUninvokedLocalMessages(sessionId, { deliverableOnly: true })
             .filter((msg) => msg.scheduledAt === null || msg.scheduledAt <= now)
         this.noteHandedOver(sessionId, queued)

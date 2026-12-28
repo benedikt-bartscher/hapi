@@ -206,6 +206,28 @@ describe('handleSessionChildExited owner guard', () => {
         }
     })
 
+    it.each([
+        { isConnected: true, isLocal: false, status: 'indeterminate' },
+        { isConnected: false, isLocal: false, status: 'queued' },
+        { isConnected: true, isLocal: true, status: 'queued' }
+    ])('finds an OpenCode prompt $status if a terminal opens the session before its exit is reported (sent while connected: $isConnected, to a terminal: $isLocal)', async ({ isConnected, isLocal, status }) => {
+        const rooms = new Map<string, Set<string>>()
+        const { engine, store } = createEngine(rooms)
+        try {
+            registerMachine(engine)
+            const { id } = createOwnedSession(engine, 'opened', { flavor: 'opencode', opencodeSessionId: 'native' })
+            markActive(engine, id)
+            if (isLocal) engine.getSession(id)!.agentState = { controlledByUser: true }
+            if (isConnected) rooms.set(`session:${id}`, new Set(['socket']))
+            await engine.sendMessage(id, { text: 'hello', localId: 'prompt' })
+            engine['sessionCache'].expireInactive(Date.now() + 310_000)
+            expect(await engine.prepareLocalResume(id, NAMESPACE)).toMatchObject({ type: 'success' })
+            expect(store.messages.lookupQueuedMessage(id, 'prompt').status).toBe(status)
+        } finally {
+            engine.stop()
+        }
+    })
+
     it('holds remote OpenCode input after expiry', () => {
         const { engine, store } = createEngine(new Map())
         try {
@@ -539,7 +561,12 @@ describe('HAPI_CONTINUE_INTERRUPTED_SESSIONS', () => {
             }
             readMemory(2, options.memoryAfter ?? (options.memoryBefore === undefined ? 50 : undefined))
             await new Promise((resolve) => setTimeout(resolve, 20))
-            if (options.openedInTerminal) await engine.prepareLocalResume(id, NAMESPACE)
+            if (options.openedInTerminal) {
+                await engine.prepareLocalResume(id, NAMESPACE)
+                setSystemTime(Date.now() + 5 * 60_000)
+                registerMachine(engine)
+                markActive(engine, id, false)
+            }
             engine['expireInactive']()
             await new Promise((resolve) => setTimeout(resolve, 20))
             return {
@@ -554,6 +581,7 @@ describe('HAPI_CONTINUE_INTERRUPTED_SESSIONS', () => {
 
     afterEach(() => {
         delete process.env.HAPI_CONTINUE_INTERRUPTED_SESSIONS
+        setSystemTime()
     })
 
     it('reopens a session that was cut off mid-turn and tells the agent to continue', async () => {
@@ -677,46 +705,203 @@ describe('HAPI_CONTINUE_INTERRUPTED_SESSIONS', () => {
         }
     })
 
-    it('waits for a prompt that was still being translated when the session was merged', async () => {
+    it.each([
+        { flavor: 'claude', isConnected: true, hubToo: false, resumed: [1, 2, 3, 3], status: 'queued' },
+        { flavor: 'claude', isConnected: true, hubToo: true, resumed: [1, 2, 3, 4], status: 'queued' },
+        // Once it was sent, nobody knows whether the agent took it.
+        { flavor: 'opencode', isConnected: true, hubToo: false, resumed: [1, 1, 1, 1], status: 'indeterminate' },
+        { flavor: 'opencode', isConnected: false, hubToo: false, resumed: [1, 2, 2, 2], status: 'indeterminate' }
+    ])('reopens a session up to three times that is killed each time before it takes the message ($flavor, sent while connected: $isConnected, hub restarts too: $hubToo)', async (options) => {
         process.env.HAPI_CONTINUE_INTERRUPTED_SESSIONS = '1'
+        const rooms = new Map<string, Set<string>>()
+        const { engine: firstEngine, store } = createEngine(rooms)
+        let engine = firstEngine
+        let resumed = 0
+        const start = () => {
+            registerMachine(engine)
+            engine.resumeSession = async (sessionId) => {
+                resumed += 1
+                const row = store.sessions.getSession(sessionId)!
+                // Each process shares either its PID or its start time with the last one.
+                store.sessions.updateSessionMetadata(sessionId, {
+                    ...row.metadata as object, hostPid: PID + Math.floor(resumed / 2), hostStartMarker: `generation ${Math.ceil(resumed / 2)}`
+                }, row.metadataVersion, NAMESPACE)
+                engine.handleRealtimeEvent({ type: 'session-updated', sessionId })
+                markActive(engine, sessionId, false)
+                return { type: 'success', sessionId }
+            }
+        }
+        try {
+            start()
+            const { id } = createOwnedSession(engine, 'killed', { flavor: options.flavor, opencodeSessionId: 'native' })
+            markActive(engine, id)
+            if (options.isConnected) rooms.set(`session:${id}`, new Set(['socket']))
+            const counts: number[] = []
+            for (let kills = 1; kills <= 4; kills += 1) {
+                if (options.hubToo && kills > 1) {
+                    engine.stop()
+                    engine = createEngine(rooms, store).engine
+                    start()
+                }
+                const { hostPid, hostStartMarker } = engine.getSession(id)!.metadata!
+                for (let reports = 1; reports <= 2; reports += 1) {
+                    engine.handleSessionChildExited({
+                        machineId: MACHINE, namespace: NAMESPACE, sid: id, pid: hostPid!,
+                        processStartMarker: hostStartMarker, time: Date.now(), killed: true
+                    })
+                }
+                engine.handleMachineAlive({ machineId: MACHINE, time: Date.now(), health: { collectedAt: kills, memoryPercent: 50 } })
+                engine['expireInactive']()
+                await new Promise((resolve) => setTimeout(resolve, 10))
+                counts.push(resumed)
+            }
+            expect(counts).toEqual([...options.resumed])
+            const messages = store.messages.getMessages(id, 10)
+            expect(messages).toHaveLength(1)
+            expect(store.messages.lookupQueuedMessage(id, messages[0]!.id).status).toBe(options.status)
+        } finally {
+            engine.stop()
+        }
+    })
+
+    it.each(['before', 'during'])('leaves a session to the terminal whose process is killed %s the handoff', async (when) => {
+        process.env.HAPI_CONTINUE_INTERRUPTED_SESSIONS = '1'
+        const { engine } = createEngine(new Map())
+        let resumed = 0
+        try {
+            registerMachine(engine)
+            engine.resumeSession = async (sessionId) => {
+                resumed += 1
+                return { type: 'success', sessionId }
+            }
+            const { id } = createOwnedSession(engine, 'killed')
+            markActive(engine, id)
+            const kill = async () => {
+                engine.handleSessionChildExited({
+                    machineId: MACHINE, namespace: NAMESPACE, sid: id, pid: PID,
+                    processStartMarker: START_MARKER, time: Date.now(), killed: true
+                })
+            }
+            if (when === 'before') await kill()
+            engine['rpcGateway'].handoffSessionToLocal = kill
+            await expect(engine.handoffSessionToLocal(id, NAMESPACE)).resolves.toEqual({ type: 'success' })
+            engine.handleMachineAlive({ machineId: MACHINE, time: Date.now(), health: { collectedAt: 1, memoryPercent: 50 } })
+            engine['expireInactive']()
+            await new Promise((resolve) => setTimeout(resolve, 10))
+            expect(resumed).toBe(0)
+        } finally {
+            engine.stop()
+        }
+    })
+
+    it.each([
+        { thinking: true, isRunnerBackFirst: false },
+        { thinking: true, isRunnerBackFirst: true },
+        { thinking: false, isRunnerBackFirst: false }
+    ])('leaves a session to the terminal that finds its process gone (thinking: $thinking, reported by a runner first: $isRunnerBackFirst)', async ({ thinking, isRunnerBackFirst }) => {
+        process.env.HAPI_CONTINUE_INTERRUPTED_SESSIONS = '1'
+        const { engine, events } = createEngine(new Map())
+        let resumed = 0
+        try {
+            registerMachine(engine)
+            engine.resumeSession = async (sessionId) => {
+                resumed += 1
+                return { type: 'success', sessionId }
+            }
+            const { id } = createOwnedSession(engine, 'killed')
+            markActive(engine, id, thinking)
+            const gone = { pid: PID, processStartMarker: START_MARKER }
+            const report = () => engine.handleSessionChildExited({
+                ...gone, machineId: MACHINE, namespace: NAMESPACE, sid: id, time: Date.now(), whileRunnerDown: true
+            })
+            if (isRunnerBackFirst) report()
+            const exited = [{ pid: PID - 1, processStartMarker: START_MARKER }, gone]
+            await expect(engine.prepareLocalResume(id, NAMESPACE, { machineId: MACHINE, exited })).resolves.toEqual({ type: 'success', revived: false })
+            report()
+            engine['expireInactive']()
+            await new Promise((resolve) => setTimeout(resolve, 10))
+            expect(resumed).toBe(0)
+            expect(events.some((event) => event.type === 'session-ended')).toBe(false)
+        } finally {
+            engine.stop()
+        }
+    })
+
+    it.each([
+        { reason: 'its process is still connected', isConnected: true },
+        { reason: 'another process runs it by now', pid: PID - 1 },
+        { reason: 'the PID was reused', processStartMarker: 'another generation' },
+        { reason: 'it is on another machine', machineId: 'machine-2' }
+    ])('does not believe a terminal that the process of a session is gone if $reason', async ({ isConnected, machineId = MACHINE, pid = PID, processStartMarker = START_MARKER }) => {
+        const rooms = new Map<string, Set<string>>()
+        const { engine } = createEngine(rooms)
+        try {
+            registerMachine(engine)
+            const { id } = createOwnedSession(engine, 'running')
+            markActive(engine, id)
+            if (isConnected) rooms.set(`session:${id}`, new Set(['socket']))
+            await expect(engine.prepareLocalResume(id, NAMESPACE, { machineId, exited: [{ pid, processStartMarker }] }))
+                .resolves.toMatchObject({ type: 'error', code: 'session_active' })
+            expect(engine.getSession(id)).toMatchObject({ active: true, thinking: true })
+        } finally {
+            engine.stop()
+        }
+    })
+
+    /** A prompt for the cut-off session is still being translated when its machine goes down. Later the session is merged into another one. */
+    async function mergeWhileTranslating(beforeMerge: (engine: SyncEngine, otherId: string, translate: () => Promise<void>) => Promise<void>) {
         const { engine, store } = createEngine(new Map())
         const settle = () => new Promise((resolve) => setTimeout(resolve, 20))
         try {
             registerMachine(engine)
             const { id } = createOwnedSession(engine, 'cut-off', { translateInput: true })
             markActive(engine, id)
-            const duplicate = createOwnedSession(engine, 'duplicate', { hostPid: PID + 1 })
-            markActive(engine, duplicate.id, false)
+            const other = createOwnedSession(engine, 'other', { claudeSessionId: 'claude-session-2', translateInput: false })
             engine.resumeSession = async (sessionId) => {
                 markActive(engine, sessionId, false)
                 return { type: 'success', sessionId }
             }
-            let translate!: (text: string) => void
+            let finish!: (text: string) => void
             Object.assign(engine['messageService'], {
-                inputTranslation: new InputTranslationService({ translate: () => new Promise((resolve) => { translate = resolve }) })
+                inputTranslation: new InputTranslationService({ translate: () => new Promise((resolve) => { finish = resolve }) })
             })
-            const prompt = engine.sendMessage(id, { text: '你好', localId: 'while-down' })
+            const prompt = engine.sendMessage(id, { text: '你好', localId: 'translated' })
             await settle()
-            for (const [sid, pid] of [[id, PID], [duplicate.id, PID + 1]] as const) {
-                engine.handleSessionChildExited({
-                    machineId: MACHINE, namespace: NAMESPACE, sid, pid,
-                    processStartMarker: START_MARKER, time: Date.now(), whileRunnerDown: true
-                })
-            }
+            const translate = async () => { finish('Hello'); await prompt; await settle() }
+            engine.handleSessionChildExited({
+                machineId: MACHINE, namespace: NAMESPACE, sid: id, pid: PID,
+                processStartMarker: START_MARKER, time: Date.now(), whileRunnerDown: true
+            })
             await settle()
-            expect(engine.getSessions().map((session) => session.id)).toEqual([duplicate.id])
+            await beforeMerge(engine, other.id, translate)
+            await engine['sessionCache'].mergeSessions(id, other.id, NAMESPACE)
             engine['expireInactive']()
             await settle()
-            const prompts = () => store.messages.getMessages(duplicate.id, 10)
+            const prompts = () => store.messages.getMessages(other.id, 10)
                 .map((message) => (message.content as { content: { text: string } }).content.text)
-            expect(prompts()).toEqual([])
-            translate('Hello')
-            await prompt
-            await settle()
-            expect(prompts()).toEqual(['Hello', continuePrompt({})])
+            const untilTranslated = prompts()
+            await translate()
+            return { untilTranslated, prompts: prompts() }
         } finally {
             engine.stop()
         }
+    }
+
+    it('waits for a prompt that was still being translated when the session was merged', async () => {
+        process.env.HAPI_CONTINUE_INTERRUPTED_SESSIONS = '1'
+        expect(await mergeWhileTranslating(async () => {})).toEqual({
+            untilTranslated: [],
+            prompts: ['Hello', continuePrompt({})]
+        })
+    })
+
+    it.each(['before', 'after'])('leaves the session alone if the other one was sent a newer prompt, translated %s the merge', async (when) => {
+        process.env.HAPI_CONTINUE_INTERRUPTED_SESSIONS = '1'
+        const { prompts } = await mergeWhileTranslating(async (engine, otherId, translate) => {
+            await engine.sendMessage(otherId, { text: 'newer', localId: 'newer' })
+            if (when === 'before') await translate()
+        })
+        expect(prompts).toEqual(when === 'before' ? ['Hello', 'newer'] : ['newer', 'Hello'])
     })
 
     it('leaves a session to the terminal that is opening it', async () => {

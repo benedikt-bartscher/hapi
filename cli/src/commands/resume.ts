@@ -309,7 +309,7 @@ async function resolveSessionId(api: ApiClient, machineId: string, args: string[
  * before the local launcher reopens `target.sessionId`. Rejects targets that
  * cannot be reopened here; hands an active remote session over to this
  * terminal so only one process ever drives the conversation. The same goes for
- * an agent whose process was killed.
+ * an agent whose process was killed, which the hub may not have noticed yet.
  */
 export async function prepareLocalResume(api: ApiClient, target: LocalResumeTarget, machineId: string): Promise<void> {
     assertTargetMachine(target, machineId)
@@ -319,8 +319,11 @@ export async function prepareLocalResume(api: ApiClient, target: LocalResumeTarg
     if (policy.kind === 'reject') {
         throw new Error(policy.message)
     }
-    await stopLeftoverAgent(target.sessionId)
-    if (policy.kind === 'skipHandoff') {
+    const exited = await stopLeftoverAgent(target.sessionId)
+    if (target.active && exited.length > 0 && await api.prepareExitedSessionForLocalResume(target.sessionId, { machineId, exited })) {
+        return
+    }
+    if (policy.kind === 'skipHandoff' && target.active) {
         return
     }
 
@@ -336,7 +339,8 @@ export async function prepareLocalResume(api: ApiClient, target: LocalResumeTarg
         await api.handoffSessionToLocal(target.sessionId)
     } else {
         // An inactive row may carry a hub archive that existing-session
-        // bootstrap refuses; the hub clears it for this intentional revive.
+        // bootstrap refuses; the hub clears it for this intentional revive,
+        // and does not reopen the session by itself any more.
         await api.prepareSessionForLocalResume(target.sessionId)
     }
 }

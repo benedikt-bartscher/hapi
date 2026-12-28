@@ -156,7 +156,9 @@ export function addMessage(
     localId?: string,
     scheduledAt?: number | null,
     createdAt?: number,
-    receivedAt?: number
+    receivedAt?: number,
+    /** For a prompt that is not handed over yet. `sentAt`: when it was sent, if it had to be translated first. */
+    prompt?: { sentAt?: number }
 ): StoredMessage {
     const now = Date.now()
     // Client-provided origin timestamp (e.g. a Claude transcript entry's own
@@ -205,9 +207,9 @@ export function addMessage(
         const previousHead = getNewestMessagePosition(db, sessionId)
         prepareCached(db, `
             INSERT INTO messages (
-                id, session_id, content, created_at, received_at, seq, local_id, invoked_at, scheduled_at
+                id, session_id, content, created_at, received_at, seq, local_id, invoked_at, scheduled_at, agent_delivered
             ) VALUES (
-                @id, @session_id, @content, @created_at, @received_at, @seq, @local_id, @invoked_at, @scheduled_at
+                @id, @session_id, @content, @created_at, @received_at, @seq, @local_id, @invoked_at, @scheduled_at, @agent_delivered
             )
         `).run({
             id,
@@ -222,7 +224,8 @@ export function addMessage(
             seq: msgSeq,
             local_id: localId ?? null,
             invoked_at: invokedAt,
-            scheduled_at: scheduledAt ?? null
+            scheduled_at: scheduledAt ?? null,
+            agent_delivered: prompt ? 0 : null
         })
         indexMessageContent(db, {
             id,
@@ -242,7 +245,7 @@ export function addMessage(
                 prepareCached(db, 'UPDATE messages SET content_revision = (SELECT content_revision FROM sessions WHERE id = ?) WHERE id = ?').run(sessionId, id)
             }
         }
-        recordUserMessage(db, sessionId, content, stampedAt)
+        recordUserMessage(db, sessionId, content, prompt?.sentAt ?? stampedAt)
         const positionAt = invokedAt ?? stampedAt
         if (previousHead && positionAt < previousHead.at) bumpAppendEpoch(db, sessionId)
         const row = prepareCached(db, 'SELECT * FROM messages WHERE id = ?').get(id) as DbMessageRow | undefined
@@ -1886,21 +1889,13 @@ export function markMessagesInvoked(
     })
 }
 
-/**
- * Notes whether queued prompts may have reached the session's process. That is
- * assumed unless `agent_delivered` is 0: those never left the hub.
- */
-export function markMessagesHandedOver(
-    db: Database,
-    sessionId: string,
-    localIds: string[],
-    handedOver: boolean
-): number {
+/** Notes that queued prompts may have reached the session's process. Until then, their `agent_delivered` is 0. */
+export function markMessagesHandedOver(db: Database, sessionId: string, localIds: string[]): number {
     if (localIds.length === 0) return 0
     return prepareCached(db, `
-        UPDATE messages SET agent_delivered = ?
+        UPDATE messages SET agent_delivered = NULL
         WHERE session_id = ? AND local_id IN (${localIds.map(() => '?').join(', ')}) AND invoked_at IS NULL
-    `).run(handedOver ? null : 0, sessionId, ...localIds).changes
+    `).run(sessionId, ...localIds).changes
 }
 
 /** Move an uninvoked steer through its durable delivery states. */

@@ -7,7 +7,7 @@
  * - No E2E encryption; data is stored as JSON in SQLite
  */
 
-import { BLOCKED_NOTIFY_STALE_MS, getArchivedFork, getFlavorLabel, getForkChild, getForkPreviewCut, getForkWhileRunning, getNativeChatStore, getNativeIdDedupPolicy, getNativeIdRecoverySource, getNativeSessionId, getNativeSessionIdField, getRewindHistoryRestore, getRewindProtocol, getRewindStopPreparation, NativeIdRecovery, type NativeIdRecoverySource, notifyBlockerKey, isBlockedNotifyStatus, type SessionReadStateRequest, isKnownFlavor, isSameNativeIdDedupIdentity, matchesClaudeSessionId, resolveNativeIdDedupIdentity, isLiveLifecycleState, isSteeringSupportedForSession, hasActiveSteeringTurn, MACHINE_CAPABILITIES, type LocalResumeTarget, type NativeSessionIdField, type ResumableSession, type SessionEndReason } from '@hapi/protocol'
+import { BLOCKED_NOTIFY_STALE_MS, getArchivedFork, getFlavorLabel, getForkChild, getForkPreviewCut, getForkWhileRunning, getNativeChatStore, getNativeIdDedupPolicy, getNativeIdRecoverySource, getNativeSessionId, getNativeSessionIdField, getRewindHistoryRestore, getRewindProtocol, getRewindStopPreparation, NativeIdRecovery, type NativeIdRecoverySource, notifyBlockerKey, isBlockedNotifyStatus, type SessionReadStateRequest, isKnownFlavor, isSameNativeIdDedupIdentity, matchesClaudeSessionId, resolveNativeIdDedupIdentity, isLiveLifecycleState, isSteeringSupportedForSession, hasActiveSteeringTurn, MACHINE_CAPABILITIES, type LocalResumePrepareRequest, type LocalResumeTarget, type NativeSessionIdField, type ResumableSession, type SessionEndReason } from '@hapi/protocol'
 import {
     cliBinaryUpdatedOnDisk,
     isMachineCapabilitySkewed,
@@ -94,7 +94,7 @@ import { resolveConfirmedDshIdentity, SessionCache } from './sessionCache'
 import { isWaiting } from './sessionIdle'
 import { ArchiveCleanupError } from './archiveCleanupError'
 import { AutomaticTitleSuggestionService } from './automaticTitleSuggestion'
-import { InterruptedTurnContinuer } from './interruptedTurns'
+import { CONTINUE_MESSAGE_LOCAL_ID_PREFIX, InterruptedTurnContinuer } from './interruptedTurns'
 import { extractMessageEventType } from '../notifications/eventParsing'
 import { SessionEnumerationCache } from './sessionEnumerationCache'
 import { buildOperatorUnblockEvent, deliveredOperatorReplyAt, extractSessionNotifySignal, messageReceivedAt, notifySignalIdentity, operatorReplyDeliveredAt, ingestNotifySummaryFromMessage, isDeliveredOperatorReply, isOperatorReplyMessage } from './workGraphNotifyIngest'
@@ -637,7 +637,9 @@ export class SyncEngine {
             getSession: (sessionId) => this.sessionCache.getSession(sessionId),
             isMachineOnline: (machineId) => this.machineCache.getMachine(machineId)?.active === true,
             getMachineHealth: (machineId) => this.machineCache.getMachine(machineId)?.health,
+            openedInTerminalAt: (sessionId) => this.localStarts.get(sessionId),
             getNewestPromptIds: (sessionId, limit) => this.store.messages.getNewestPromptLocalIds(sessionId, limit),
+            hasQueuedMessage: (sessionId) => this.getQueuedContinuation(sessionId) !== undefined,
             wake: (sessionId) => this.wakeSession(sessionId),
             whenTranslated: (sessionId) => this.messageService.whenTranslated(sessionId),
             sendMessage: (sessionId, payload) => {
@@ -2328,23 +2330,25 @@ export class SyncEngine {
             const ownerRegisteredAt = session.metadata?.lifecycleStateSince
             if (ownerRegisteredAt === undefined || payload.time < ownerRegisteredAt) return false
         }
-        const wasCutOff = session.thinking || isWaiting(session)
+        // The CLI may have lost session-end while disconnected from the Hub.
+        this.holdOpenCodePrompts(session, payload.whileRunnerDown || payload.killed ? 'sent' : true)
+        const continuedAt = this.getQueuedContinuation(session.id)?.createdAt ?? null
+        const wasCutOff = session.thinking || isWaiting(session) || continuedAt !== null
             || this.sessionCache.getInterruptedAt(session.id) !== null
             || this.sessionCache.getInterruptedWaitAt(session.id) !== null
         const expires = payload.whileRunnerDown || (payload.killed && wasCutOff && this.interruptedTurns !== null)
-        // The CLI may have lost session-end while disconnected from the Hub.
-        if (session.metadata.flavor === 'opencode' && session.metadata.opencodeSessionId && session.agentState?.controlledByUser !== true) {
-            this.sweepImmediateQueuedOnSessionEnd(session.id, payload.time, payload.whileRunnerDown || payload.killed ? 'sent' : true)
-        }
         if (expires) {
             // The session did not end, its machine or process went away: let it
             // expire as its silence would have, only without waiting for the
             // timeout.
             this.expireSessions(session.id)
             const turnAt = this.sessionCache.getInterruptedAt(session.id)
-            const at = turnAt ?? this.sessionCache.getInterruptedWaitAt(session.id)
+            const at = turnAt ?? continuedAt ?? this.sessionCache.getInterruptedWaitAt(session.id)
             if (at !== null) {
-                this.interruptedTurns?.add(session.id, payload.machineId, { at, waiting: turnAt === null, killed: payload.killed })
+                this.interruptedTurns?.add(session.id, payload.machineId, {
+                    process: `${payload.pid} ${payload.processStartMarker}`,
+                    at, waiting: turnAt === null, queued: turnAt === null && continuedAt !== null, killed: payload.killed
+                })
             }
             return true
         }
@@ -3541,6 +3545,18 @@ export class SyncEngine {
         const current = this.store.messages.lookupQueuedMessage(sessionId, messageId)
         if (current.status === 'invoked') return invokedResponse(current.message)
         return { status: 'failed', error: failure, localId }
+    }
+
+    /** The hub's message to continue, if the agent has not taken it yet. The next process of the session gets it, too. */
+    private getQueuedContinuation(sessionId: string): StoredMessage | undefined {
+        return this.store.messages.getImmediateQueuedLocalMessages(sessionId)
+            .find(({ localId }) => localId?.startsWith(CONTINUE_MESSAGE_LOCAL_ID_PREFIX))
+    }
+
+    /** Its process is gone, and nobody knows what became of the prompts that it had received. */
+    private holdOpenCodePrompts(session: Session, which: true | 'sent'): void {
+        if (session.metadata?.flavor !== 'opencode' || !session.metadata.opencodeSessionId || session.agentState?.controlledByUser === true) return
+        this.sweepImmediateQueuedOnSessionEnd(session.id, Date.now(), which)
     }
 
     sweepImmediateQueuedOnSessionEnd(sessionId: string, invokedAt: number, holdUndelivered?: boolean | 'sent'): void {
@@ -6443,14 +6459,23 @@ export class SyncEngine {
      * `hapi claude --resume`): clear a hub-authored archive before the CLI
      * reopens the row with `--existing-session-id`, the same way hub reopen
      * does before spawning. The #1911 guard still rejects CLI metadata writes
-     * that try to un-archive on their own.
+     * that try to un-archive on their own. The CLI may also be the first to
+     * notice that the session's process is gone, above all while the runner is down.
      */
-    async prepareLocalResume(sessionId: string, namespace: string): Promise<LocalResumePrepareResult> {
+    async prepareLocalResume(sessionId: string, namespace: string, request?: LocalResumePrepareRequest): Promise<LocalResumePrepareResult> {
         const access = this.resolveSessionAccess(sessionId, namespace)
         if (!access.ok) {
             return access.reason === 'access-denied'
                 ? { type: 'error', message: 'Session access denied', code: 'access_denied' }
                 : { type: 'error', message: 'Session not found', code: 'session_not_found' }
+        }
+        // One that is connected is not gone, only out of the terminal's sight, for example in another container.
+        if (request && !this.io.of('/cli').adapter.rooms.has(`session:${access.sessionId}`)) {
+            for (const exited of request.exited) {
+                this.handleSessionChildExited({
+                    ...exited, machineId: request.machineId, namespace, sid: access.sessionId, time: Date.now(), whileRunnerDown: true
+                })
+            }
         }
         if (access.session.active) {
             return { type: 'error', message: 'Session is active; hand it off before reopening locally', code: 'session_active' }
@@ -6459,6 +6484,8 @@ export class SyncEngine {
             return { type: 'error', message: 'Session is being reopened right now. Try again in a moment', code: 'session_active' }
         }
         this.localStarts.set(access.sessionId, Date.now())
+        // Once the terminal has started it, a report of the old process's exit is not accepted any more.
+        this.holdOpenCodePrompts(access.session, 'sent')
         const metadata = access.session.metadata
         if (metadata?.lifecycleState !== 'archived' || metadata.archivedBy !== 'hub') {
             return { type: 'success', revived: false }
@@ -7602,7 +7629,7 @@ export class SyncEngine {
             return { type: 'error', message: 'Shared sessions attach without handoff', code: 'control_mode_not_applicable' }
         }
         if (!access.session.active) {
-            return { type: 'success' }
+            return this.claimForTerminal(access.sessionId, namespace)
         }
 
         if (access.session.agentState?.controlledByUser === true && !access.session.metadata?.capabilities?.concurrentClients) {
@@ -7632,7 +7659,13 @@ export class SyncEngine {
             }
         }
 
-        return { type: 'success' }
+        return this.claimForTerminal(access.sessionId, namespace)
+    }
+
+    /** Its process may also have been killed, and then the hub must not reopen it, too. */
+    private async claimForTerminal(sessionId: string, namespace: string): Promise<LocalHandoffResult> {
+        const result = await this.prepareLocalResume(sessionId, namespace)
+        return result.type === 'success' ? { type: 'success' } : { type: 'error', message: result.message, code: 'handoff_failed' }
     }
 
     private recoverClaudeSessionIdFromMessages(sessionId: string, namespace: string, field: NativeSessionIdField): string | null {

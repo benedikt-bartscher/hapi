@@ -5,15 +5,19 @@ import type { MachineHealth, Session } from '@hapi/protocol/types'
 export const CONTINUE_MESSAGE_LOCAL_ID_PREFIX = 'hapi-continue:'
 
 export type Interruption = {
+    /** Which of the session's processes is gone. */
+    process: string
     /** When the session was last known to be running. */
     at: number
     /** It was idle, but waiting for something that its process would have told it about. */
     waiting?: boolean
+    /** All it had to do was take an earlier message to continue. */
+    queued?: boolean
     /** Its process died by itself, not with the machine. */
     killed?: boolean
 }
 
-export function continuePrompt({ waiting, killed }: Omit<Interruption, 'at'>): string {
+export function continuePrompt({ waiting, killed }: Pick<Interruption, 'waiting' | 'killed'>): string {
     return `[hapi] This session was ${waiting ? 'waiting for something' : 'cut off mid-turn'} when `
         + `${killed ? 'its process was killed, possibly because the machine ran out of memory' : 'its machine restarted'}. `
         + 'Commands and background tasks you had running are gone. '
@@ -34,6 +38,8 @@ type PendingTurn = Interruption & {
     sessionId: string
     machineId: string
     addedAt: number
+    /** How many starts in a row were for the same message, including the next one. */
+    starts: number
     attempts: number
     retryAt: number
 }
@@ -47,8 +53,8 @@ type PendingTurn = Interruption & {
  */
 export class InterruptedTurnContinuer {
     private readonly pending = new Set<PendingTurn>()
-    /** By session: when the last turn was cut off that has been dealt with. */
-    private readonly settled = new Map<string, number>()
+    /** By session: the last turn that has been dealt with. */
+    private readonly settled = new Map<string, PendingTurn>()
     /** By machine: the newest reading when a session was last killed or started there. */
     private readonly outdatedReadings = new Map<string, number>()
     private readonly busyMachines = new Set<string>()
@@ -57,8 +63,12 @@ export class InterruptedTurnContinuer {
         getSession: (sessionId: string) => Session | undefined
         isMachineOnline: (machineId: string) => boolean
         getMachineHealth: (machineId: string) => MachineHealth | null | undefined
+        /** When a terminal last went on to open it. */
+        openedInTerminalAt: (sessionId: string) => number | undefined
         /** localIds of the newest prompts that reached the agent, newest first. */
         getNewestPromptIds: (sessionId: string, limit: number) => string[]
+        /** Whether an earlier message to continue has not reached the agent yet. */
+        hasQueuedMessage: (sessionId: string) => boolean
         /** Starts the session if needed; the id it runs under, or null when that failed. */
         wake: (sessionId: string) => Promise<string | null>
         /** Resolves once the prompts that are being translated for it are stored. Undefined if there are none. */
@@ -69,13 +79,19 @@ export class InterruptedTurnContinuer {
 
     add(sessionId: string, machineId: string, interruption: Interruption): void {
         const known = this.find(sessionId)
+        const last = known ?? this.settled.get(sessionId)
         // The runner repeats a report until it hears that it arrived.
-        if (interruption.at === (known?.at ?? this.settled.get(sessionId))) return
+        if (interruption.process === last?.process) return
         if (interruption.killed) this.expectNewReading(machineId)
-        const turn = Object.assign(known ?? {}, { ...interruption, sessionId, machineId, addedAt: this.now(), attempts: 0, retryAt: 0 })
-        this.pending.add(turn)
-        // Prompts from before are stored late if they had to be translated.
-        void this.deps.whenTranslated(sessionId)?.then(() => { turn.addedAt = this.now() })
+        // The process that was to continue this turn died before it could, so that attempt has failed.
+        if (interruption.at === known?.at) {
+            Object.assign(known, interruption)
+            return
+        }
+        // Not updated in place: an attempt for the earlier one may be under way.
+        if (known) this.pending.delete(known)
+        const starts = interruption.queued && last ? last.starts + 1 : 1
+        this.pending.add({ ...interruption, sessionId, machineId, addedAt: this.now(), starts, attempts: 0, retryAt: 0 })
     }
 
     /** Both expiring a session and resuming it can merge it into another one. */
@@ -103,8 +119,8 @@ export class InterruptedTurnContinuer {
     }
 
     private settle(turn: PendingTurn): void {
-        this.pending.delete(turn)
-        this.settled.set(turn.sessionId, turn.at)
+        // Otherwise it was cut off again, or merged, since.
+        if (this.pending.delete(turn)) this.settled.set(turn.sessionId, turn)
     }
 
     private expectNewReading(machineId: string): void {
@@ -147,6 +163,8 @@ export class InterruptedTurnContinuer {
         if (!session || session.metadata?.lifecycleState === 'archived') return false
         // Somebody has already picked the session up again.
         if ((session.lastUserMessageAt ?? 0) > turn.addedAt) return false
+        const openedInTerminalAt = this.deps.openedInTerminalAt(sessionId)
+        if (openedInTerminalAt !== undefined && openedInTerminalAt >= turn.at) return false
         // A person works in its terminal, or has to answer something first.
         if (session.agentState?.controlledByUser === true || session.agentState?.startingMode === 'pty') return false
         if (Object.keys(session.agentState?.requests ?? {}).length > 0) return false
@@ -155,22 +173,30 @@ export class InterruptedTurnContinuer {
             // These only say that it waits, not that it needs somebody.
             && !['waiting', 'pending'].includes(normalizeNotifyStatus(report.status))
             && !session.blockedAck?.keys?.includes(notifyBlockerKey(report.at))) return false
+        if (turn.starts > MAX_IN_A_ROW) return false
         const prompts = this.deps.getNewestPromptIds(sessionId, MAX_IN_A_ROW)
         return prompts.length < MAX_IN_A_ROW || prompts.some((id) => !id.startsWith(CONTINUE_MESSAGE_LOCAL_ID_PREFIX))
     }
 
     private async continueTurn(turn: PendingTurn): Promise<boolean> {
+        const hasQueuedMessage = this.deps.hasQueuedMessage(turn.sessionId)
+        // Somebody has cancelled it.
+        if (turn.queued && !hasQueuedMessage) return true
         try {
             const activeSessionId = await this.deps.wake(turn.sessionId)
             if (!activeSessionId) return false
             // Somebody may have picked it up while it was starting.
             let translated: Promise<void> | undefined
             while ((translated = this.deps.whenTranslated(activeSessionId))) await translated
-            if (!this.shouldContinue(activeSessionId, turn)) return true
-            await this.deps.sendMessage(activeSessionId, {
-                text: continuePrompt(turn),
-                localId: `${CONTINUE_MESSAGE_LOCAL_ID_PREFIX}${randomUUID()}`
-            })
+            // Or it was cut off again.
+            if (!this.pending.has(turn) || !this.shouldContinue(activeSessionId, turn)) return true
+            if (!this.deps.getSession(activeSessionId)?.active) return false
+            if (!hasQueuedMessage) {
+                await this.deps.sendMessage(activeSessionId, {
+                    text: continuePrompt(turn),
+                    localId: `${CONTINUE_MESSAGE_LOCAL_ID_PREFIX}${randomUUID()}`
+                })
+            }
             console.log(`[interrupted-turns] continued ${activeSessionId}`)
             return true
         } finally {
