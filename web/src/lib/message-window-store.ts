@@ -1369,8 +1369,7 @@ function applyLatestResponse(
     // this response replaces. Keep asking for the latest page until no row was
     // left out during the request. Positions cannot tell: a queued prompt that
     // arrived later is kept and hides the missing row.
-    const missesLiveRow = options.replaceServerRows
-        && previous.newerRowsMissed !== options.newerRowsMissedAtRequestStart
+    const missesLiveRow = previous.newerRowsMissed !== options.newerRowsMissedAtRequestStart
     const newest = options.replaceServerRows ? windowHead : newerPosition(windowHead, knownHead)
     const responseOldest = pagePosition(response.page.nextBeforeAt, response.page.nextBeforeSeq)
     const previousOldest = readPosition(previous.oldestPositionAt, previous.oldestPositionSeq)
@@ -1639,8 +1638,9 @@ async function runTailSync(sessionId: string, controller: TailSyncController): P
         }
 
         const readAgainIfRowMissed = () => {
-            const controller = tailSyncControllers.get(sessionId)
-            if (controller && getState(sessionId).requiresLatestReset) controller.trailingRequested = true
+            const { requiresLatestReset, hasMoreNewer } = getState(sessionId)
+            // Forward paging brings the row to a reader who is further up.
+            if (requiresLatestReset && !hasMoreNewer) controller.trailingRequested = true
         }
         let after = initialCursor
         let until: MessagePosition | null = null

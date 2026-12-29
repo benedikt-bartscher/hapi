@@ -2673,6 +2673,27 @@ describe('subagents whose call is older than the loaded messages', () => {
         setMessageWindowTargetLock(id, false)
     })
 
+    it('shows the card of a subagent that wrote its first steps while the connection was lost', async () => {
+        const id = sessionId('subagent-call-recovery')
+        const api = createApi(vi.fn()
+            .mockResolvedValueOnce(latestPage([answer]))
+            .mockResolvedValueOnce(afterResponse(steps, {
+                nextAfterAt: 502_000,
+                nextAfterSeq: 502,
+                snapshotHeadAt: 502_000,
+                snapshotHeadSeq: 502
+            }))
+            .mockResolvedValueOnce(latestPage([answer, ...steps], [call])))
+        await syncTailMessages(api, id)
+
+        await recoverWindowAfterGapResume(api, id)
+
+        expect(shownBlocks(id)).toMatchObject([
+            { text: 'answer' },
+            { children: [{ text: 'step-501' }, { text: 'step-502' }] }
+        ])
+    })
+
     it('does not move a card whose call is loaded', async () => {
         const id = sessionId('subagent-call-loaded')
         const next = makeClaudeMessage({ id: 'step-503', seq: 503, parentToolUseId: 'toolu_agent' })
@@ -3421,6 +3442,30 @@ describe('paging evicted newer rows back into ordinary history', () => {
         await vi.waitFor(() => expect(getMessageWindowState(id).isSyncingTail).toBe(false))
 
         await vi.waitFor(() => expect(seqs(id).slice(-2)).toEqual([TOTAL, TOTAL + 1]))
+    })
+
+    it.each([1, 5])('shows %i live rows that a full window drops during a gap recovery', async (live) => {
+        const id = sessionId(`gap-recovery-live-rows-${live}`)
+        const { api, getMessages, server } = await openAndLoadOlder(id, 3)
+        setMessageViewMode(id, 'history')
+        getMessages.mockResolvedValueOnce(afterResponse([], {
+            hasMore: false, nextAfterAt: TOTAL * 1_000, nextAfterSeq: TOTAL, snapshotHeadAt: TOTAL * 1_000, snapshotHeadSeq: TOTAL
+        }))
+        getMessages.mockImplementationOnce(async () => {
+            // The hub answered before the rows existed, so this page cannot carry them.
+            server.head = TOTAL + live
+            ingestIncomingMessages(id, range(TOTAL + 1, server.head))
+            return latestResponse(range(1_401, TOTAL), { hasMore: true, nextBeforeAt: 1_401_000, nextBeforeSeq: 1_401 })
+        })
+        const shown = seqs(id)
+        await recoverWindowAfterGapResume(api, id)
+        await vi.waitFor(() => expect(getMessageWindowState(id).isSyncingTail).toBe(false))
+        expect(seqs(id)).toEqual(shown)
+
+        setMessageViewMode(id, 'tail')
+        await syncTailMessages(api, id, { ensureAfterCurrent: true })
+
+        expect(seqs(id).slice(-live - 1)).toEqual(range(TOTAL, TOTAL + live).map((message) => message.seq))
     })
 
     it('marks the evicted newer rows reachable and keeps loading older pages', async () => {
