@@ -1934,7 +1934,10 @@ describe('history view and older pagination', () => {
                 nextBeforeAt: 8_000,
                 nextBeforeSeq: 8
             }))
-            .mockResolvedValueOnce(latestResponse([row(10)], { epoch: 4, reset: true }))
+            .mockResolvedValueOnce(latestResponse([
+                makeAgentMessage({ id: 'missed', seq: 11, at: 9_500 }),
+                row(10)
+            ], { epoch: 4, reset: true }))
         const api = createApi(getMessages)
         await syncTailMessages(api, id)
 
@@ -1946,6 +1949,7 @@ describe('history view and older pagination', () => {
         // sends the late rows this client may have missed.
         await syncTailMessages(api, id)
         expect(getMessages).toHaveBeenLastCalledWith(id, expect.objectContaining({ afterSeq: 10, epoch: 1 }))
+        expect(getMessageWindowState(id).messages.map((message) => message.id)).toEqual(['missed', 'row-10'])
         expect(getMessageWindowState(id).epoch).toBe(4)
     })
 
