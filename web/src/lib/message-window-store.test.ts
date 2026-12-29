@@ -6447,6 +6447,53 @@ describe('gap recovery', () => {
             expect(getMessageWindowState(id).isSyncingTail).toBe(false)
         })
 
+        it('stops asking again when rows are stored late during every request', async () => {
+            const id = sessionId('gap-reader-constant-late-rows')
+            const hub = createHub(rows(1, 600))
+            await readBack(hub.api, id, 1)
+            const read = shownIds(id)
+            const answer = hub.getMessages.getMockImplementation()!
+            hub.getMessages.mockClear()
+            hub.getMessages.mockImplementation(async (session, query) => {
+                const calls = hub.getMessages.mock.calls.length
+                if (calls <= 20) {
+                    hub.messages.push(row(600 + calls, 5_955))
+                    hub.epoch += 1
+                }
+                return answer(session, query)
+            })
+            await recoverWindowAfterGapResume(hub.api, id)
+
+            expect(hub.getMessages).toHaveBeenCalledTimes(3)
+            expect(shownIds(id)).toEqual([...read.slice(0, -5), 'r601', 'r602', 'r603', ...read.slice(-5)])
+            expect(getMessageWindowState(id).isSyncingTail).toBe(false)
+        })
+
+        it('replaces the window when a rewind follows a row that was stored late', async () => {
+            const id = sessionId('gap-reader-late-row-then-rewind')
+            const hub = createHub(rows(1, 600))
+            await readBack(hub.api, id, 1)
+            hub.messages.push(row(601, 5_955))
+            hub.epoch = 2
+            const answer = hub.getMessages.getMockImplementation()!
+            hub.getMessages
+                .mockImplementationOnce(async (session, query) => {
+                    const page = await answer(session, query)
+                    hub.messages = [...rows(1, 590), ...rows(602, 610)]
+                    hub.epoch = 3
+                    hub.rewriteEpoch = 3
+                    return page
+                })
+                .mockImplementationOnce(answer)
+                .mockRejectedValueOnce(new Error('offline'))
+            await recoverWindowAfterGapResume(hub.api, id)
+            // Nothing from after the rewind joins the messages from before it.
+            expect(shownIds(id)).toEqual(idsOf(rows(381, 600)))
+
+            await recoverWindowAfterGapResume(hub.api, id)
+            expect(shownIds(id)).toEqual(idsOf([...rows(400, 590), ...rows(602, 610)]))
+        })
+
         it('still catches up after a row was stored late during the refresh of a tool call', async () => {
             const id = sessionId('gap-reader-late-refresh')
             const hub = createHub(rows(1, 600))
@@ -6870,6 +6917,26 @@ describe('gap recovery', () => {
             await recovering
 
             expect(shownIds(id)).toEqual([...idsOf(rows(383, 1_000)), 'next-prompt'])
+        })
+
+        it('does not queue a consumed prompt again when the check returns its stored row', async () => {
+            const id = sessionId('gap-reader-stale-own-prompt')
+            const hub = createHub(rows(1, 1_000))
+            await readBackUntilNewMessageTrims(hub, id)
+            appendOptimisticMessage(id, makeUserMessage({
+                id: 'sent-prompt', localId: 'sent-prompt', createdAt: 10_010, invokedAt: null, status: 'queued'
+            }))
+            const held = shownIds(id)
+            hub.messages.push(prompt)
+            const beforeConsumption = await hub.getMessages(id, { limit: 200 })
+            const check = deferred<MessagesResponse>()
+            hub.getMessages.mockImplementationOnce(() => check.promise)
+            const recovering = recoverWindowAfterGapResume(hub.api, id)
+            markMessagesConsumed(id, ['sent-prompt'], 10_040)
+            check.resolve(beforeConsumption)
+            await recovering
+
+            expect(shownIds(id)).toEqual(held.slice(0, -1))
         })
 
         it('does not bring back rows that a trimmed window dropped as superseded', async () => {

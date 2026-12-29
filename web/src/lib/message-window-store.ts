@@ -1359,9 +1359,11 @@ function refreshTrimmedHistory(
     cancelledIds: ReadonlySet<string>
 ): InternalState {
     const held = new Map(previous.messages.map((message) => [message.id, message]))
+    const unchanged = (id: string) => held.get(id) === requestBaseline.get(id)
     // Rows that a live update changed since the request are newer.
     const rows = withoutCancelled(response.messages, cancelledIds)
-        .filter(({ id }) => held.get(id) === requestBaseline.get(id))
+        // Until the hub returns it, a prompt sent from here has its local id.
+        .filter(({ id, localId }) => unchanged(id) && (localId === null || unchanged(localId)))
     const cursor = readPosition(previous.contextNewestAt, previous.contextNewestSeq)
     const head = newestPositionOf(response)
     return mergeRowsUpToForwardGap(buildState(previous, {
@@ -1734,10 +1736,14 @@ async function runTailSync(
 
             if (returnedFromTrimmedHistory(getState(sessionId))) return await runTailSync(sessionId, controller)
 
-            if (response.page.epoch !== epoch && keepsReadRows(getState(sessionId), response.page)) {
+            if (epoch === null) {
+                // Starting over sends the window's epoch, so the hub resets it.
+                if (isRewritten(getState(sessionId).epoch, response.page)) return await runTailSync(sessionId, controller)
+            } else if (response.page.epoch !== epoch && keepsReadRows(getState(sessionId), response.page)) {
                 // The hub resets for rows that were only stored late as well.
                 // The cursor still holds, and the latest page has those rows.
-                epoch = response.page.epoch
+                // Without an epoch, the next late row causes no other reset.
+                epoch = null
                 needsLatestPage = true
                 continue
             }
@@ -1767,7 +1773,7 @@ async function runTailSync(
 
             updateState(sessionId, (previous) => {
                 if (previous.syncGeneration !== generation) return previous
-                // The epoch stays, although a repeated request has a newer one:
+                // The epoch stays, although a repeated request can have a newer one:
                 // only the older one lets the tail find late rows this window lacks.
                 const held = new Map(previous.messages.map((message) => [message.id, message]))
                 // Rows that a live update changed since the request are newer.
