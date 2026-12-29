@@ -13,7 +13,7 @@
     },
     "cli": {
       "name": "@twsxtd/hapi",
-      "version": "0.37.5+pr3181.8",
+      "version": "0.37.5+pr3181.9",
       "bin": {
         "hapi": "bin/hapi.cjs",
       },
