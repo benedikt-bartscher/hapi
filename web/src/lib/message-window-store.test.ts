@@ -2254,6 +2254,42 @@ describe('history view and older pagination', () => {
             expect(shownSeqs(id)).toEqual([400, ...loaded.slice(0, 799)])
         })
 
+        it('keeps the size of a window over the limit when the latest page adds a row', async () => {
+            const id = sessionId('subagent-over-limit-late-row')
+            const getMessages = vi.fn()
+            const api = await openAt(id, getMessages, 2_001)
+            setMessageViewMode(id, 'history')
+            ingestIncomingMessages(id, makeRows(HISTORY_WINDOW_SIZE - 1, 2_002))
+            const inOuter = { parentToolUseId: 'toolu_outer' }
+            getMessages
+                .mockResolvedValueOnce(pageOf([
+                    makeClaudeMessage({ id: 'result', seq: 1_801, resultOfToolUseId: 'toolu_tool', ...inOuter }),
+                    ...makeRows(199, 1_802, 'toolu_outer')
+                ]))
+                .mockResolvedValueOnce(pageOf([
+                    ...makeRows(199, 1_601),
+                    makeClaudeMessage({ id: 'call', seq: 1_800, startsToolUseId: 'toolu_tool', ...inOuter })
+                ]))
+            await fetchOlderMessages(api, id)
+            const { messages, epoch } = getMessageWindowState(id)
+            expect(messages).toHaveLength(801)
+
+            const newest = messages.at(-1)!
+            const late = { ...makeClaudeMessage({ id: 'late', seq: 5_000 }), createdAt: 2_590_500, invokedAt: 2_590_500 }
+            const head = { snapshotHeadAt: newest.invokedAt!, snapshotHeadSeq: newest.seq! }
+            getMessages
+                .mockResolvedValueOnce(afterResponse([], {
+                    epoch: epoch!, nextAfterAt: newest.invokedAt!, nextAfterSeq: newest.seq!, ...head
+                }))
+                .mockResolvedValueOnce(latestResponse([...messages.slice(-10), late], {
+                    epoch: epoch!, hasMore: true, nextBeforeAt: messages.at(-10)!.invokedAt!, nextBeforeSeq: messages.at(-10)!.seq!, ...head
+                }))
+            await recoverWindowAfterGapResume(api, id)
+            expect(shownSeqs(id)).toHaveLength(801)
+            expect(shownSeqs(id).slice(-3)).toEqual([2_597, 2_598, 2_599])
+            expect(shownSeqs(id)).toContain(5_000)
+        })
+
         it('does not grow with the results that are loaded before their calls', async () => {
             const id = sessionId('subagent-read-on-again')
             const getMessages = vi.fn()
@@ -6605,6 +6641,35 @@ describe('gap recovery', () => {
             return held
         }
 
+        it.each([
+            { name: 'drops live messages behind the gap', missed: rows(1_741, 2_000), end: 1_940 },
+            { name: 'keeps live messages without a gap before them', missed: rows(1_741, 1_940), end: 1_950 }
+        ])('$name when the catch-up overflows the window', async ({ name, missed, end }) => {
+            const id = sessionId(`gap-reader-overflow-${name}`)
+            const hub = createHub(rows(1, 1_570))
+            await readBack(hub.api, id, 1)
+            const seen = rows(1_571, 1_740)
+            hub.messages.push(...seen)
+            ingestIncomingMessages(id, seen)
+            expect(shownIds(id)).toEqual(idsOf(rows(1_351, 1_740)))
+
+            hub.messages.push(...missed)
+            const next = missed.at(-1)!.seq! + 1
+            const live = rows(next, next + 19)
+            const answer = hub.getMessages.getMockImplementation()!
+            hub.getMessages.mockImplementationOnce(async (session, query) => {
+                const page = await answer(session, query)
+                hub.messages.push(...live)
+                ingestIncomingMessages(id, live)
+                return page
+            })
+            await reconnect(hub.api, id)
+            expect(shownIds(id)).toEqual(idsOf(rows(1_351, end)))
+
+            await returnToTail(hub.api, id)
+            expect(shownIds(id)).toEqual(idsOf(rows(next - 180, next + 19)))
+        })
+
         it('ends a trimmed window at the gap when the catch-up failed', async () => {
             const id = sessionId('gap-reader-overflow-failed-catch-up')
             const hub = createHub(rows(1, 1_570))
@@ -6626,6 +6691,44 @@ describe('gap recovery', () => {
 
             await fetchNewerMessages(hub.api, id)
             expect(shownIds(id).slice(-200)).toEqual(idsOf(rows(1_741, 1_940)))
+        })
+
+        it('keeps the caught-up rows and prompts of a trimmed window when the latest page fails', async () => {
+            const id = sessionId('gap-reader-overflow-failed-latest')
+            const hub = createHub(rows(1, 1_570))
+            await readBack(hub.api, id, 1)
+            const seen = rows(1_571, 1_740)
+            hub.messages.push(...seen)
+            ingestIncomingMessages(id, seen)
+
+            hub.messages.push(...rows(1_741, 2_000))
+            const answer = hub.getMessages.getMockImplementation()!
+            hub.getMessages.mockImplementationOnce(async (session, query) => {
+                const page = await answer(session, query)
+                const live = [...rows(2_001, 2_020), makeUserMessage({
+                    id: 'waiting', seq: 2_021, localId: 'sent-waiting', createdAt: 20_210, invokedAt: null
+                })]
+                hub.messages.push(...live)
+                ingestIncomingMessages(id, live)
+                return page
+            }).mockRejectedValueOnce(new Error('offline'))
+            await recoverWindowAfterGapResume(hub.api, id)
+            const held = [...idsOf(rows(1_351, 1_940)), 'waiting']
+            expect(shownIds(id)).toEqual(held)
+
+            await syncTailMessages(hub.api, id)
+            expect(shownIds(id)).toEqual(held)
+        })
+
+        it('cuts no row for one that was stored late while there is room', async () => {
+            const id = sessionId('gap-reader-late-row-with-room')
+            const hub = createHub(rows(1, 1_000))
+            await readBack(hub.api, id, 3)
+            hub.messages.push(row(1_001, 9_955))
+            hub.epoch = 2
+            await reconnect(hub.api, id)
+            expect(shownIds(id)).toEqual(idsOf([...rows(381, 995), row(1_001), ...rows(996, 1_000)]))
+            expect(getMessageWindowState(id).requiresLatestReset).toBe(false)
         })
 
         it('shows the tail to a reader who returns to it after the catch-up overflowed the window', async () => {
