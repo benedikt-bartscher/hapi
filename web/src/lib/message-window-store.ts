@@ -117,6 +117,9 @@ type InternalState = MessageWindowState & {
     contextNewestAt: number | null
     contextNewestSeq: number | null
     requiresLatestReset: boolean
+    // Where a pending gap recovery starts. Live rows move the newest cursor
+    // past the rows it has to load, but not this.
+    recoverFrom: MessagePosition | null
     // A gap resume asked for an authoritative latest page applied as an
     // upsert: rows the window holds are replaced by id, but already-loaded
     // history outside the latest page and the oldest cursor survive the
@@ -157,6 +160,8 @@ type TailSyncController = {
     trailingRequested: boolean
     runningPrefersLatest: boolean
     runningPendingRecovery: boolean
+    recoverAgain: boolean
+    cancelledIds: Set<string>
 }
 
 const states = new Map<string, InternalState>()
@@ -480,6 +485,7 @@ function createState(sessionId: string): InternalState {
         hasMoreNewer: false,
         requiresLatestReset: false,
         preferLatestOnActivation: false,
+        recoverFrom: null,
         pendingGapRecovery: false,
         newerRowsMissed: 0,
         pendingPromptAcks: new Map(),
@@ -750,6 +756,7 @@ function buildState(
         | 'hasMoreNewer'
         | 'requiresLatestReset'
         | 'preferLatestOnActivation'
+        | 'recoverFrom'
         | 'pendingGapRecovery'
         | 'newerRowsMissed'
         | 'pendingPromptAcks'
@@ -1294,9 +1301,19 @@ function pagePosition(at: number | null, seq: number | null): MessagePosition | 
     return at !== null && seq !== null ? { at, seq } : null
 }
 
+function newestPositionOf(response: MessagesResponse): MessagePosition | null {
+    return pagePosition(response.page.snapshotHeadAt, response.page.snapshotHeadSeq)
+        ?? derivePosition(response.messages, 'newest')
+}
+
 /** Rows that were only stored late leave the loaded rows and cursors valid. */
 function isRewritten(epoch: number | null, page: MessagesResponse['page']): boolean {
     return epoch !== null && (epoch < (page.rewriteEpoch ?? page.epoch) || epoch > page.epoch)
+}
+
+/** A prompt can be cancelled after the hub has read the page that holds it. */
+function withoutCancelled(messages: DecryptedMessage[], cancelledIds: ReadonlySet<string>): DecryptedMessage[] {
+    return messages.filter(({ id, localId }) => !cancelledIds.has(id) && !cancelledIds.has(localId ?? ''))
 }
 
 function applyLatestResponse(
@@ -1306,6 +1323,7 @@ function applyLatestResponse(
         replaceServerRows: boolean
         requestBaseline: Map<string, DecryptedMessage>
         newerRowsMissedAtRequestStart: number
+        cancelledIds: ReadonlySet<string>
         trimLimit?: number
     }
 ): InternalState {
@@ -1314,7 +1332,7 @@ function applyLatestResponse(
             .filter((message) => message.queueDismissed)
             .map((message) => message.id)
     )
-    const retainedResponseMessages = response.messages
+    const retainedResponseMessages = withoutCancelled(response.messages, options.cancelledIds)
         .filter(shouldRetainWindowMessage)
         .map((message) => (
             dismissedIds.has(message.id)
@@ -1343,8 +1361,7 @@ function applyLatestResponse(
     ])
     const { kept, oldest: oldestKept } = trimPreservingQueued(incoming, options.trimLimit ?? VISIBLE_WINDOW_SIZE, 'append')
     const epochChanged = previous.epoch !== null && response.page.epoch !== previous.epoch
-    const snapshotHead = pagePosition(response.page.snapshotHeadAt, response.page.snapshotHeadSeq)
-        ?? derivePosition(response.messages, 'newest')
+    const snapshotHead = newestPositionOf(response)
     const newestKept = derivePosition(kept, 'newest')
     const knownHead = readPosition(previous.newestPositionAt, previous.newestPositionSeq)
     const windowHead = newerPosition(snapshotHead, newestKept)
@@ -1485,11 +1502,49 @@ async function fetchInitialContextPage(
     }
 }
 
-async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
+/** The latest page, extended back to where the catch-up ended: more than a page
+ *  of rows can have arrived since. */
+async function fetchLatestBackTo(
+    api: ApiClient,
+    sessionId: string,
+    end: MessagePosition,
+    generation: number
+): Promise<MessagesResponse> {
+    const latest = await api.getMessages(sessionId, { limit: PAGE_SIZE })
+    let { messages, page } = latest
+    let before = pagePosition(page.nextBeforeAt, page.nextBeforeSeq)
+    while (page.hasMore && before && comparePosition(before, end) > 0 && isCurrentTailSync(sessionId, generation)) {
+        const older = await api.getMessages(sessionId, { beforeAt: before.at, beforeSeq: before.seq, limit: PAGE_SIZE })
+        // The newer pages can still hold rows that are gone by now. A page of
+        // the rewritten history replaces the window, so nothing needs filling.
+        if (isRewritten(page.epoch, older.page)) return api.getMessages(sessionId, { limit: PAGE_SIZE })
+        const { hasMore, nextBeforeAt, nextBeforeSeq } = older.page
+        const next = pagePosition(nextBeforeAt, nextBeforeSeq)
+        if (next && comparePosition(next, before) >= 0) {
+            throw new Error('Message tail cursor did not advance')
+        }
+        messages = [...older.messages, ...messages]
+        page = { ...page, hasMore, nextBeforeAt, nextBeforeSeq }
+        before = next
+    }
+    return { ...latest, messages, page }
+}
+
+/** Before the first message. Where a sync of an empty chat ends. */
+const HISTORY_START: MessagePosition = { at: 0, seq: 1 }
+
+async function runTailSync(sessionId: string, controller: TailSyncController): Promise<void> {
+    const { api, cancelledIds } = controller
+    cancelledIds.clear()
     const generation = beginTailSync(sessionId)
     try {
         const initial = getState(sessionId)
-        const initialCursor = getNewestCursor(initial)
+        const initialCursor = initial.recoverFrom ?? getNewestCursor(initial)
+        let syncedThrough = initialCursor
+        const recoveryAfterRun = () => ({
+            pendingGapRecovery: controller.recoverAgain,
+            recoverFrom: controller.recoverAgain ? syncedThrough : null
+        })
         const preferLatestOnActivation = initial.preferLatestOnActivation
         const pendingGapRecovery = initial.pendingGapRecovery
         const canIncrement = initialCursor !== null
@@ -1539,6 +1594,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                     : null
                 allowContext = false
                 if (!isCurrentTailSync(sessionId, generation)) return false
+                syncedThrough = newestPositionOf(response) ?? HISTORY_START
                 updateState(sessionId, (previous) => {
                     if (previous.syncGeneration !== generation) return previous
                     const next = applyLatestResponse(previous, response, {
@@ -1552,14 +1608,16 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                             || (initial.epoch !== null && response.page.epoch !== initial.epoch)
                             || (preferLatestOnActivation && !pendingGapRecovery),
                         requestBaseline,
-                        newerRowsMissedAtRequestStart
+                        newerRowsMissedAtRequestStart,
+                        cancelledIds
                     })
                     if (!context) {
-                        return buildState(next, { preferLatestOnActivation: false, pendingGapRecovery: false })
+                        return buildState(next, { preferLatestOnActivation: false, ...recoveryAfterRun() })
                     }
-                    return buildState(mergeIntoWindow(next, context.messages, { mode: 'prepend' }), {
+                    const older = withoutCancelled(context.messages, cancelledIds)
+                    return buildState(mergeIntoWindow(next, older, { mode: 'prepend' }), {
                         preferLatestOnActivation: false,
-                        pendingGapRecovery: false,
+                        ...recoveryAfterRun(),
                         hasMore: context.page.hasMore,
                         oldestPositionAt: context.page.nextBeforeAt,
                         oldestPositionSeq: context.page.nextBeforeSeq
@@ -1601,12 +1659,14 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
             if (!isCurrentTailSync(sessionId, generation)) return
 
             if (response.page.reset || response.page.direction === 'latest') {
+                syncedThrough = newestPositionOf(response) ?? HISTORY_START
                 updateState(sessionId, (previous) => {
                     if (previous.syncGeneration !== generation) return previous
                     return applyLatestResponse(previous, response, {
                         replaceServerRows: true,
                         requestBaseline,
-                        newerRowsMissedAtRequestStart
+                        newerRowsMissedAtRequestStart,
+                        cancelledIds
                     })
                 })
                 catchUpReset = true
@@ -1619,10 +1679,15 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
             if (until === null) {
                 until = snapshotHead
             }
+            syncedThrough = nextAfter ?? after
 
             updateState(sessionId, (previous) => {
                 if (previous.syncGeneration !== generation) return previous
-                const merged = mergeIntoWindow(previous, response.messages, {
+                const held = new Map(previous.messages.map((message) => [message.id, message]))
+                // Rows that a live update changed since the request are newer.
+                const rows = withoutCancelled(response.messages, cancelledIds)
+                    .filter(({ id }) => held.get(id) === requestBaseline.get(id))
+                const merged = mergeIntoWindow(previous, rows, {
                     advanceTailRevision: true
                 })
                 if (merged.requiresLatestReset) {
@@ -1638,6 +1703,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                     epoch: response.page.epoch,
                     newestPositionAt: newest?.at ?? null,
                     newestPositionSeq: newest?.seq ?? null,
+                    recoverFrom: pendingGapRecovery ? syncedThrough : null,
                     warning: null
                 })
             })
@@ -1664,7 +1730,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                 updateState(sessionId, (previous) => {
                     if (previous.syncGeneration !== generation) return previous
                     return buildState(previous, {
-                        pendingGapRecovery: false,
+                        ...recoveryAfterRun(),
                         preferLatestOnActivation: false
                     })
                 })
@@ -1685,18 +1751,21 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                 // On a catch-up failure the catch above skips this block, the
                 // original cursor and the flag survive, and the next sync
                 // retries the whole recovery.
+                controller.recoverAgain = false
                 const requestBaseline = new Map(getState(sessionId).messages.map((message) => [message.id, message]))
                 const newerRowsMissedAtRequestStart = getState(sessionId).newerRowsMissed
-                const response = await api.getMessages(sessionId, { limit: PAGE_SIZE })
+                const response = await fetchLatestBackTo(api, sessionId, syncedThrough, generation)
                 if (!isCurrentTailSync(sessionId, generation)) return
                 updateState(sessionId, (previous) => {
                     if (previous.syncGeneration !== generation) return previous
-                    const trimLimit = Math.min(OLDER_LOAD_WINDOW_SIZE, Math.max(VISIBLE_WINDOW_SIZE, previous.messages.length))
+                    const windowSize = previous.viewMode === 'history' ? HISTORY_WINDOW_SIZE : VISIBLE_WINDOW_SIZE
+                    const trimLimit = Math.min(OLDER_LOAD_WINDOW_SIZE, Math.max(windowSize, previous.messages.length))
                     const next = applyLatestResponse(previous, response, {
                         replaceServerRows: response.page.reset
                             || (previous.epoch !== null && response.page.epoch !== previous.epoch),
                         requestBaseline,
                         newerRowsMissedAtRequestStart,
+                        cancelledIds,
                         trimLimit
                     })
                     // The activation flag is consumed here — the upsert
@@ -1771,7 +1840,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                 // only now is the recovery complete.
                 updateState(sessionId, (previous) => {
                     if (previous.syncGeneration !== generation) return previous
-                    return buildState(previous, { pendingGapRecovery: false })
+                    return buildState(previous, recoveryAfterRun())
                 })
             }
         }
@@ -1790,7 +1859,8 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
 function startTailSync(sessionId: string, controller: TailSyncController): Promise<void> {
     const runningPrefersLatest = getState(sessionId).preferLatestOnActivation
     const runningPendingRecovery = getState(sessionId).pendingGapRecovery
-    const running = runTailSync(controller.api, sessionId)
+    controller.recoverAgain = false
+    const running = runTailSync(sessionId, controller)
     controller.running = running
     controller.runningPrefersLatest = runningPrefersLatest
     controller.runningPendingRecovery = runningPendingRecovery
@@ -1801,6 +1871,12 @@ function startTailSync(sessionId: string, controller: TailSyncController): Promi
         controller.running = null
         controller.runningPrefersLatest = false
         controller.runningPendingRecovery = false
+        const { requiresLatestReset, viewMode } = getState(sessionId)
+        // Syncing a window that is marked for a reset replaces it. While somebody
+        // reads its history, that waits for the next sync.
+        if (controller.recoverAgain && !(requiresLatestReset && viewMode === 'history')) {
+            controller.trailingRequested = true
+        }
         if (!controller.trailingRequested) {
             return
         }
@@ -1930,7 +2006,9 @@ export function syncTailMessages(
             running: null,
             trailingRequested: false,
             runningPrefersLatest: false,
-            runningPendingRecovery: false
+            runningPendingRecovery: false,
+            recoverAgain: false,
+            cancelledIds: new Set()
         }
         tailSyncControllers.set(sessionId, controller)
     }
@@ -1948,7 +2026,9 @@ export function syncTailMessages(
             return controller.running
         }
         if (controller.runningPendingRecovery && state.pendingGapRecovery) {
-            return controller.running
+            return options.ensureAfterCurrent
+                ? waitForTailSyncDrain(sessionId, controller, controller.running)
+                : controller.running
         }
         controller.trailingRequested = false
         return startTailSync(sessionId, controller)
@@ -2001,8 +2081,29 @@ export function recoverWindowAfterGapResume(api: ApiClient, sessionId: string): 
     ) {
         return syncTailMessages(api, sessionId)
     }
-    updateState(sessionId, (current) => buildState(current, { pendingGapRecovery: true }))
+    updateState(sessionId, (current) => buildState(current, {
+        pendingGapRecovery: true,
+        recoverFrom: current.recoverFrom ?? getNewestCursor(current)
+    }))
     return syncTailMessages(api, sessionId)
+}
+
+/**
+ * Gap recovery for the session's own stream, the one that feeds this window.
+ *
+ * The hub pushes nothing it stored before that stream was registered, and a sync
+ * that was already running may have asked for its latest page before that. Then
+ * the recovery runs once more, starting where the pages of that sync ended.
+ */
+export function recoverWindowAfterSessionSseConnect(api: ApiClient, sessionId: string): Promise<void> {
+    const controller = tailSyncControllers.get(sessionId)
+    const running = controller?.running
+    const recovery = recoverWindowAfterGapResume(api, sessionId)
+    if (!controller || !running || controller.running !== running) {
+        return recovery
+    }
+    controller.recoverAgain = true
+    return waitForTailSyncDrain(sessionId, controller, running)
 }
 
 /**
@@ -2781,6 +2882,13 @@ export function removeOptimisticMessage(sessionId: string, localId: string): voi
             ? previous
             : buildState(previous, { messages })
     }, true)
+}
+
+/** Remove a prompt that the hub has deleted, also from the answers that a running
+ *  sync is still waiting for. */
+export function removeCancelledMessage(sessionId: string, messageId: string): void {
+    tailSyncControllers.get(sessionId)?.cancelledIds.add(messageId)
+    removeOptimisticMessage(sessionId, messageId)
 }
 
 export function markMessagesIndeterminate(sessionId: string, localIds: string[]): void {
