@@ -1324,6 +1324,27 @@ function isTrimmedHistory(state: InternalState): boolean {
         && state.requiresLatestReset && state.contextNewestAt !== null
 }
 
+/** Ends a trimmed window where nothing is missing yet. Live rows after that would hide the gap from forward paging. */
+function endTrimmedHistoryAt(state: InternalState, end: MessagePosition): InternalState {
+    const cursor = readPosition(state.contextNewestAt, state.contextNewestSeq)
+    if (!cursor || comparePosition(cursor, end) <= 0) return state
+    return buildState(state, {
+        messages: state.messages.filter((message) => (
+            isQueuedForInvocation(message)
+            || isCodexAgentRunMessage(message)
+            || !isPositionPastForwardCursor(message, end)
+        )),
+        contextNewestAt: end.at,
+        contextNewestSeq: end.seq,
+        hasMoreNewer: true
+    })
+}
+
+/** The reader returned to the tail during a request. Its answer can lack live rows that the trimmed window left out. */
+function returnedFromTrimmedHistory(state: InternalState): boolean {
+    return state.epoch === null
+}
+
 /** A prompt can be cancelled after the hub has read the page that holds it. */
 function withoutCancelled(messages: DecryptedMessage[], cancelledIds: ReadonlySet<string>): DecryptedMessage[] {
     return messages.filter(({ id, localId }) => !cancelledIds.has(id) && !cancelledIds.has(localId ?? ''))
@@ -1607,6 +1628,15 @@ async function runTailSync(
             })
         }
 
+        const { recoverFrom } = initial
+        if (trimmedHistory && recoverFrom) {
+            // The last catch-up failed, and nothing repeats it for this window.
+            updateState(sessionId, (previous) => {
+                if (previous.syncGeneration !== generation) return previous
+                return endTrimmedHistoryAt(previous, recoverFrom)
+            })
+        }
+
         if (!canIncrement && !trimmedHistory) {
             // Cold windows and cached re-entry prioritize the newest usable
             // messages for first paint. Structural resets and cursor-backed
@@ -1702,11 +1732,7 @@ async function runTailSync(
             })
             if (!isCurrentTailSync(sessionId, generation)) return
 
-            if (getState(sessionId).epoch === null) {
-                // The reader returned to the tail of a trimmed window. Only the
-                // latest page may end its reset, even if they scroll up again.
-                return await runTailSync(sessionId, controller)
-            }
+            if (returnedFromTrimmedHistory(getState(sessionId))) return await runTailSync(sessionId, controller)
 
             if (response.page.epoch !== epoch && keepsReadRows(getState(sessionId), response.page)) {
                 // The hub resets for rows that were only stored late as well.
@@ -1750,7 +1776,13 @@ async function runTailSync(
                 // A live row can have trimmed the window during the request.
                 const merged = mergeRowsUpToForwardGap(previous, rows)
                 if (merged.requiresLatestReset) {
-                    return buildState(merged, { warning: null })
+                    const ended = response.page.hasMore && syncedThrough
+                        ? endTrimmedHistoryAt(merged, syncedThrough)
+                        : merged
+                    return buildState(ended, {
+                        recoverFrom: pendingGapRecovery ? syncedThrough : null,
+                        warning: null
+                    })
                 }
                 const currentNewest = getNewestCursor(merged)
                 const newest = nextAfter && currentNewest
@@ -1809,6 +1841,7 @@ async function runTailSync(
                     ? await fetchLatestBackTo(api, sessionId, syncedThrough, generation)
                     : await api.getMessages(sessionId, { limit: PAGE_SIZE })
                 if (!isCurrentTailSync(sessionId, generation)) return
+                if (returnedFromTrimmedHistory(getState(sessionId))) return await runTailSync(sessionId, controller)
                 const pageOldest = pagePosition(response.page.nextBeforeAt, response.page.nextBeforeSeq)
                 if (
                     reading
@@ -1828,7 +1861,7 @@ async function runTailSync(
                     if (previous.syncGeneration !== generation) return previous
                     const keepsRows = !response.page.reset && keepsReadRows(previous, response.page)
                     refreshedTrimmed = keepsRows && isTrimmedHistory(previous)
-                    const next = refreshedTrimmed
+                    let next = refreshedTrimmed
                         ? refreshTrimmedHistory(previous, response, requestBaseline, cancelledIds)
                         : applyLatestResponse(previous, response, {
                             replaceServerRows: !keepsRows && (
@@ -1843,6 +1876,16 @@ async function runTailSync(
                                 ? previous.messages.length + response.messages.length
                                 : Math.min(OLDER_LOAD_WINDOW_SIZE, Math.max(VISIBLE_WINDOW_SIZE, previous.messages.length))
                         })
+                    if (keepsRows && !refreshedTrimmed) {
+                        // A reader's window loses its newest rows, not the oldest.
+                        next = mergeIntoWindow(next, next.messages, {
+                            mode: 'prepend',
+                            regularLimit: Math.max(
+                                OLDER_LOAD_WINDOW_SIZE,
+                                historyMergeLimit(previous.messages, next.messages)
+                            )
+                        })
+                    }
                     // The activation flag is consumed here — the upsert
                     // subsumed its refresh — but the recovery stays pending
                     // until the row sweep below succeeds, so a failed context
@@ -1884,9 +1927,10 @@ async function runTailSync(
                         const context = await api.getMessageContext(sessionId, candidate.id)
                         if (!isCurrentTailSync(sessionId, generation)) return
                         const held = getState(sessionId)
-                        if (held.epoch === null || (held.viewMode === 'tail' && held.epoch !== response.page.epoch)) {
-                            // The reader returned to the tail, but this run
-                            // doesn't load the rows that their window lacks.
+                        if (returnedFromTrimmedHistory(held)
+                            // Back at the tail, they also need older late rows,
+                            // which this run doesn't load.
+                            || (held.viewMode === 'tail' && held.epoch !== response.page.epoch)) {
                             return await runTailSync(sessionId, controller)
                         }
                         const refreshed = context?.messages.find((message) => message.id === candidate.id)
@@ -2003,7 +2047,7 @@ function enterTailMode(previous: InternalState): InternalState {
         newestPositionAt: forceLatest ? null : previous.newestPositionAt,
         newestPositionSeq: forceLatest ? null : previous.newestPositionSeq,
         // The reset covers the recovery. Left pending, it would let the reset
-        // join a recovery that has already read its latest page.
+        // join a recovery that already runs, and get lost if that one fails.
         pendingGapRecovery: !forceLatest && previous.pendingGapRecovery,
         recoverFrom: forceLatest ? null : previous.recoverFrom,
         // The context window is being left behind; its forward cursor must not

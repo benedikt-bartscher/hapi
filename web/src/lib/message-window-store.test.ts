@@ -6329,7 +6329,10 @@ describe('gap recovery', () => {
             hub.messages.push(row(801, 7_955))
             hub.epoch = 2
             await reconnect(hub.api, id)
-            expect(shownIds(id)).toEqual(idsOf([...rows(1, 795), row(801), ...rows(796, 800)]))
+            expect(shownIds(id)).toEqual(idsOf([...rows(1, 795), row(801), ...rows(796, 799)]))
+
+            await returnToTail(hub.api, id)
+            expect(shownIds(id)).toEqual(idsOf([...rows(602, 795), row(801), ...rows(796, 800)]))
         })
 
         it.each([
@@ -6602,6 +6605,29 @@ describe('gap recovery', () => {
             return held
         }
 
+        it('ends a trimmed window at the gap when the catch-up failed', async () => {
+            const id = sessionId('gap-reader-overflow-failed-catch-up')
+            const hub = createHub(rows(1, 1_570))
+            await readBack(hub.api, id, 1)
+            const seen = rows(1_571, 1_740)
+            hub.messages.push(...seen)
+            ingestIncomingMessages(id, seen)
+
+            hub.messages.push(...rows(1_741, 2_000))
+            hub.getMessages.mockImplementationOnce(async () => {
+                const live = rows(2_001, 2_250)
+                hub.messages.push(...live)
+                ingestIncomingMessages(id, live)
+                throw new Error('offline')
+            })
+            await recoverWindowAfterGapResume(hub.api, id)
+            await syncTailMessages(hub.api, id)
+            expect(shownIds(id)).toEqual(idsOf(rows(1_351, 1_740)))
+
+            await fetchNewerMessages(hub.api, id)
+            expect(shownIds(id).slice(-200)).toEqual(idsOf(rows(1_741, 1_940)))
+        })
+
         it('shows the tail to a reader who returns to it after the catch-up overflowed the window', async () => {
             const id = sessionId('gap-reader-returns-overflow')
             const hub = createHub(rows(1, 1_400))
@@ -6616,24 +6642,43 @@ describe('gap recovery', () => {
             expect(shownIds(id)).toEqual(idsOf(rows(1_501, 1_700)))
         })
 
-        it('shows a message that arrived during the check to a reader who then returns to the tail', async () => {
-            const id = sessionId('gap-reader-returns-live-message')
+        it('shows live messages from before and after the return to the tail during the check', async () => {
+            const id = sessionId('gap-reader-returns-live-messages')
             const hub = createHub(rows(1, 1_400))
             await readBack(hub.api, id, 3)
             hub.messages.push(...rows(1_401, 1_700))
             const answer = hub.getMessages.getMockImplementation()!
             let returning: Promise<void> | undefined
             hub.getMessages.mockImplementationOnce(answer).mockImplementationOnce(async (session, query) => {
-                const beforeMessage = await answer(session, query)
+                const beforeMessages = await answer(session, query)
                 hub.messages.push(row(1_701))
                 ingestIncomingMessages(id, [row(1_701)])
                 returning = returnToTail(hub.api, id)
-                return beforeMessage
+                hub.messages.push(row(1_702))
+                ingestIncomingMessages(id, [row(1_702)])
+                return beforeMessages
             })
             await recoverWindowAfterGapResume(hub.api, id)
             await returning
 
-            expect(shownIds(id)).toEqual(idsOf(rows(1_502, 1_701)))
+            expect(shownIds(id)).toEqual(idsOf(rows(1_503, 1_702)))
+        })
+
+        it('shows the tail to a reader who returns to it during a check that fails', async () => {
+            const id = sessionId('gap-reader-returns-failed-check')
+            const hub = createHub(rows(1, 1_400))
+            await readBack(hub.api, id, 3)
+            hub.messages.push(...rows(1_401, 1_700))
+            const answer = hub.getMessages.getMockImplementation()!
+            let returning: Promise<void> | undefined
+            hub.getMessages.mockImplementationOnce(answer).mockImplementationOnce(async () => {
+                returning = returnToTail(hub.api, id)
+                throw new Error('offline')
+            })
+            await recoverWindowAfterGapResume(hub.api, id)
+            await returning
+
+            expect(shownIds(id)).toEqual(idsOf(rows(1_501, 1_700)))
         })
 
         it('shows the tail to a reader who returns to it during a catch-up, even if they scroll up again', async () => {
@@ -6740,12 +6785,16 @@ describe('gap recovery', () => {
             expect(shownIds(id)).toEqual(held)
         })
 
-        it('still shows live messages below a search result', async () => {
+        it('still shows live messages below a search result, but no others after a gap', async () => {
             const id = sessionId('gap-reader-search-result')
             const hub = createHub(rows(1, 600))
-            expect(await loadMessageContext(hub.api, id, 'r600')).toBe(true)
+            expect(await loadMessageContext(hub.api, id, 'r500')).toBe(true)
+            hub.messages.push(row(601))
             ingestIncomingMessages(id, [row(601)])
-            expect(shownIds(id)).toEqual(['r600', 'r601'])
+            expect(shownIds(id)).toEqual(['r500', 'r601'])
+
+            await reconnect(hub.api, id)
+            expect(shownIds(id)).toEqual(idsOf([...rows(402, 500), row(601)]))
         })
 
         it('refreshes tool calls and prompts of a window that lost its newest rows', async () => {
