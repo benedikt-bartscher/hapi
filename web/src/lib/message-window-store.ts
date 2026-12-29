@@ -625,7 +625,8 @@ function derivePosition(
 ): MessagePosition | null {
     let selected: MessagePosition | null = null
     for (const message of messages) {
-        const candidate = messagePosition(message)
+        // A placed subagent call can outlast the row at its place.
+        const candidate = message.shownAt ? null : messagePosition(message)
         if (!candidate) continue
         if (!selected) {
             selected = candidate
@@ -938,14 +939,17 @@ function placeSubagentCalls(older: DecryptedMessage[], rows: DecryptedMessage[])
 }
 
 /** Trimming can take the place where a card is shown, but not that of its call.
- *  The card then goes back there. */
-function returnSubagentCalls(trim: ReturnType<typeof sliceForTrim<DecryptedMessage>>): typeof trim {
-    const oldest = derivePosition(trim.kept, 'oldest')
+ *  The card then goes back there. The call can be the oldest loaded row itself. */
+function returnSubagentCalls(
+    trim: ReturnType<typeof sliceForTrim<DecryptedMessage>>,
+    loadedFrom: MessagePosition | null
+): typeof trim {
+    const oldest = loadedFrom ?? derivePosition(trim.kept, 'oldest')
     const newest = derivePosition(trim.kept, 'newest')
     const returned = new Map(trim.dropped.flatMap(({ shownAt, ...call }) => {
         const position = shownAt ? messagePosition(call) : null
         if (!position || !oldest || !newest) return []
-        const isInside = comparePosition(position, oldest) > 0 && comparePosition(position, newest) < 0
+        const isInside = comparePosition(position, oldest) >= 0 && comparePosition(position, newest) < 0
         return isInside ? [[call.id, call] as const] : []
     }))
     return {
@@ -970,7 +974,8 @@ function keepSubagentCallPlaces(previous: InternalState, incoming: DecryptedMess
 function trimPreservingQueued(
     incoming: DecryptedMessage[],
     regularLimit: number,
-    mode: 'append' | 'prepend'
+    mode: 'append' | 'prepend',
+    loadedFrom: MessagePosition | null = null
 ): {
     kept: DecryptedMessage[]
     dropped: DecryptedMessage[]
@@ -988,7 +993,7 @@ function trimPreservingQueued(
         nonQueued.filter((message) => !isCodexAgentRunMessage(message)),
         limit
     )
-    const regularTrim = returnSubagentCalls(sliceForTrim(regular, limit, mode))
+    const regularTrim = returnSubagentCalls(sliceForTrim(regular, limit, mode), loadedFrom)
     const agentRunTrim = sliceForTrim(agentRuns, AGENT_RUN_WINDOW_SIZE, mode)
     const kept = mergeMessages([...regularTrim.kept, ...agentRunTrim.kept], queued)
     const calls = placeSubagentCalls(regularTrim.dropped, regularTrim.kept)
@@ -1071,7 +1076,10 @@ function mergeIntoWindow(
             // An older page in flight must still join the oldest loaded row.
             : previous.isLoadingMore ? merged.length : VISIBLE_WINDOW_SIZE
     )
-    const { kept, dropped, oldest: oldestKept, newest: contiguousNewest } = trimPreservingQueued(merged, regularLimit, mode)
+    const loadedFrom = mode === 'prepend'
+        ? readPosition(previous.oldestPositionAt, previous.oldestPositionSeq)
+        : null
+    const { kept, dropped, oldest: oldestKept, newest: contiguousNewest } = trimPreservingQueued(merged, regularLimit, mode, loadedFrom)
     const next = buildState(previous, {
         messages: kept,
         ...(options.advanceTailRevision
@@ -2094,7 +2102,11 @@ export async function fetchOlderMessages(
                     warning: null
                 })
             }
-            const merged = mergeIntoWindow(previous, responseRows, {
+            const extended = buildState(previous, {
+                oldestPositionAt: response.page.nextBeforeAt,
+                oldestPositionSeq: response.page.nextBeforeSeq
+            })
+            const merged = mergeIntoWindow(extended, responseRows, {
                 mode: 'prepend',
                 regularLimit: OLDER_LOAD_WINDOW_SIZE
             })
@@ -2107,8 +2119,6 @@ export async function fetchOlderMessages(
                 // A later epoch can stand for a late row that never arrived
                 // live. The next tail sync only finds it with the old epoch.
                 epoch: previous.epoch ?? response.page.epoch,
-                oldestPositionAt: response.page.nextBeforeAt,
-                oldestPositionSeq: response.page.nextBeforeSeq,
                 isLoadingMore: false,
                 historyVersion,
                 warning: null
