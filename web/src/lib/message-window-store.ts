@@ -1741,6 +1741,8 @@ async function runTailSync(
 
             updateState(sessionId, (previous) => {
                 if (previous.syncGeneration !== generation) return previous
+                // The epoch stays, although a repeated request has a newer one:
+                // only the older one lets the tail find late rows this window lacks.
                 const held = new Map(previous.messages.map((message) => [message.id, message]))
                 // Rows that a live update changed since the request are newer.
                 const rows = withoutCancelled(response.messages, cancelledIds)
@@ -1748,7 +1750,7 @@ async function runTailSync(
                 // A live row can have trimmed the window during the request.
                 const merged = mergeRowsUpToForwardGap(previous, rows)
                 if (merged.requiresLatestReset) {
-                    return buildState(merged, { epoch: response.page.epoch, warning: null })
+                    return buildState(merged, { warning: null })
                 }
                 const currentNewest = getNewestCursor(merged)
                 const newest = nextAfter && currentNewest
@@ -1757,9 +1759,6 @@ async function runTailSync(
                 return buildState(merged, {
                     readThroughRevision: Math.max(merged.readThroughRevision ?? 0, response.page.readThroughRevision ?? 0,
                         ...merged.messages.map(message => message.contentRevision ?? 0)),
-                    // The tail only finds late rows this window still lacks
-                    // with the epoch of the loaded ones.
-                    epoch: keepsReadRows(previous, response.page) ? previous.epoch : response.page.epoch,
                     newestPositionAt: newest?.at ?? null,
                     newestPositionSeq: newest?.seq ?? null,
                     recoverFrom: pendingGapRecovery ? syncedThrough : null,
@@ -1884,8 +1883,12 @@ async function runTailSync(
                         // ordinary or recovery — retries the whole sweep.
                         const context = await api.getMessageContext(sessionId, candidate.id)
                         if (!isCurrentTailSync(sessionId, generation)) return
-                        // The reader returned to the tail, which waits for this run.
-                        if (getState(sessionId).epoch === null) break
+                        const held = getState(sessionId)
+                        if (held.epoch === null || (held.viewMode === 'tail' && held.epoch !== response.page.epoch)) {
+                            // The reader returned to the tail, but this run
+                            // doesn't load the rows that their window lacks.
+                            return await runTailSync(sessionId, controller)
+                        }
                         const refreshed = context?.messages.find((message) => message.id === candidate.id)
                         if (!refreshed) {
                             // The row is no longer reachable through the
@@ -2105,7 +2108,8 @@ export function syncTailMessages(
         return startTailSync(sessionId, controller)
     }
     const state = getState(sessionId)
-    if (state.preferLatestOnActivation || state.pendingGapRecovery) {
+    // Every gap of a trimmed window needs its own check, so none joins a recovery.
+    if (state.preferLatestOnActivation || (state.pendingGapRecovery && !isTrimmedHistory(state))) {
         // A running sync snapshotted its mode at start; a newly requested
         // latest reconciliation (cached re-entry or gap recovery) must not
         // let that older run commit a plain cursor merge or a full
