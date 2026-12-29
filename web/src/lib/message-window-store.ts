@@ -1288,9 +1288,7 @@ function applyLatestResponse(
     const snapshotHead = pagePosition(response.page.snapshotHeadAt, response.page.snapshotHeadSeq)
         ?? derivePosition(response.messages, 'newest')
     const newestKept = derivePosition(kept, 'newest')
-    // A known head that neither the page nor the new window holds must not
-    // become the cursor: the next sync would start after the missing row.
-    const previousNewest = options.replaceServerRows
+    const previousNewest = (epochChanged || response.page.reset)
         ? null
         : readPosition(previous.newestPositionAt, previous.newestPositionSeq)
     const newest = [snapshotHead, newestKept, previousNewest].reduce<MessagePosition | null>(
@@ -1471,7 +1469,6 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                         ? INITIAL_PAGE_SIZE
                         : PAGE_SIZE
             let allowContext = isColdWindow
-            let missesKnownRow = false
             const fetchLatest = async (): Promise<boolean> => {
                 const requestBaseline = new Map(getState(sessionId).messages.map((message) => [message.id, message]))
                 const response = await api.getMessages(sessionId, { limit: latestPageSize })
@@ -1495,7 +1492,6 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                             || (preferLatestOnActivation && !pendingGapRecovery),
                         requestBaseline
                     })
-                    missesKnownRow = headAdvancedInFlight(next, previous) !== null
                     if (!context) {
                         return buildState(next, { preferLatestOnActivation: false, pendingGapRecovery: false })
                     }
@@ -1515,7 +1511,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
             const beforeFirst = getState(sessionId)
             if (!await fetchLatest()) return
             const afterFirst = getState(sessionId)
-            if (missesKnownRow || beforeFirst.hasMoreNewer && (afterFirst.newerRowsMissed !== beforeFirst.newerRowsMissed || headAdvancedInFlight(beforeFirst, afterFirst))) {
+            if (beforeFirst.hasMoreNewer && (afterFirst.newerRowsMissed !== beforeFirst.newerRowsMissed || headAdvancedInFlight(beforeFirst, afterFirst))) {
                 if (!await fetchLatest()) return
             }
             finishTailSync(sessionId, generation, null)

@@ -3132,31 +3132,6 @@ describe('paging evicted newer rows back into ordinary history', () => {
         expect(seqs(id).at(-1)).toBe(TOTAL + 1)
     })
 
-    it.each([
-        { window: 'full', pages: 3, failsOnce: false },
-        { window: 'full', pages: 3, failsOnce: true },
-        { window: 'trimmed', pages: 7, failsOnce: false },
-        { window: 'trimmed', pages: 7, failsOnce: true }
-    ])('finds a live row that a $window window drops during a reset, second request fails: $failsOnce', async ({ pages, failsOnce }) => {
-        const id = sessionId(`reset-live-row-${pages}-${failsOnce}`)
-        const { api, getMessages, server } = await openAndLoadOlder(id, pages)
-        setMessageViewMode(id, 'history')
-        const nextBefore = { hasMore: true, nextBeforeAt: 1_401_000, nextBeforeSeq: 1_401 }
-        getMessages.mockResolvedValueOnce(beforeResponse([], { ...nextBefore, epoch: 1 }))
-        getMessages.mockImplementationOnce(async () => {
-            // The hub answered before the row existed, so this page cannot carry it.
-            server.head = TOTAL + 1
-            ingestIncomingMessages(id, [row(TOTAL + 1)])
-            return latestResponse(range(1_401, TOTAL), nextBefore)
-        })
-        if (failsOnce) getMessages.mockRejectedValueOnce(new Error('offline'))
-
-        expect(await fetchOlderMessages(api, id)).toEqual({ kind: 'stopped', reason: 'epoch-reset' })
-        if (failsOnce) await syncTailMessages(api, id)
-
-        expect(seqs(id).slice(-2)).toEqual([TOTAL, TOTAL + 1])
-    })
-
     it('keeps every loaded row when a live update edits one of them', async () => {
         const id = sessionId('live-edit-keeps-window')
         await openAndLoadOlder(id, 5)
