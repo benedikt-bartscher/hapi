@@ -1653,7 +1653,8 @@ describe('live rows older than the latest page', () => {
         expect(loadedIds(id)).toEqual(rowIds(1, 250))
     })
 
-    it('keeps loaded rows when the reader returns to the end during a gap recovery', async () => {
+    // Differs from tiann/hapi#3208: with #3207, the return to the end drops the recovery's page and the app reads the end again.
+    it('shows live rows when the reader returns to the end during a gap recovery', async () => {
         const id = sessionId('loaded-rows-before-recovery-page')
         const recoveryPage = deferred<MessagesResponse>()
         const getMessages = vi.fn()
@@ -1664,16 +1665,25 @@ describe('live rows older than the latest page', () => {
                 snapshotHeadSeq: 700
             }))
             .mockImplementationOnce(async () => await recoveryPage.promise)
+            .mockResolvedValueOnce(latestRows(502, 701))
+            .mockResolvedValue(afterResponse([], {
+                nextAfterAt: 701,
+                nextAfterSeq: 701,
+                snapshotHeadAt: 701,
+                snapshotHeadSeq: 701
+            }))
+        const api = createApi(getMessages)
         readFarBack(id)
-        const recovery = recoverWindowAfterGapResume(createApi(getMessages), id)
+        const recovery = recoverWindowAfterGapResume(api, id)
         await vi.waitFor(() => expect(getMessages).toHaveBeenCalledTimes(2))
 
         ingestIncomingMessages(id, rows(701, 701))
         setMessageViewMode(id, 'tail')
+        const syncing = syncTailMessages(api, id, { ensureAfterCurrent: true })
         recoveryPage.resolve(latestRows(502, 701))
-        await recovery
+        await Promise.all([recovery, syncing])
 
-        expect(loadedIds(id)).toEqual(rowIds(702 - VISIBLE_WINDOW_SIZE, 701))
+        expect(loadedIds(id)).toEqual(rowIds(502, 701))
     })
 })
 
