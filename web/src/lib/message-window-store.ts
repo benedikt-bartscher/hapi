@@ -83,6 +83,7 @@ export const OLDER_LOAD_WINDOW_SIZE = 800
 const PAGE_SIZE = 200
 // Pages read per load as long as they hold nothing but rows of subagents.
 const MAX_PAGES_PER_LOAD = 5
+const MAX_RESULTS_WITHOUT_CALL = 100
 const CACHED_REENTRY_PAGE_SIZE = 20
 // ponytail: fixed budget suggested in #2045, not field-measured; tune from load timings.
 const INITIAL_CONTEXT_WAIT_MS = 500
@@ -870,38 +871,62 @@ function getToolCallIds(message: DecryptedMessage): { calls: string[]; results: 
 
 /** All rows of a subagent render inside one card, so a long run must not push
  *  the conversation out of the window. When the window is over its limit,
- *  subagents with more than an even share of half of it lose their oldest rows.
+ *  subagents with more than an even share of half of it lose their oldest
+ *  rows. Extra rows have no share.
  *
  *  A call without its result looks as if it was running. So both go together,
- *  and a result stays while its call can still come with an older page. The
- *  call of a nested subagent stays as long as its rows, which only show in its
- *  card. */
-function dropExcessSubagentRows(messages: DecryptedMessage[], limit: number): DecryptedMessage[] {
+ *  and a result stays while its call can still come with an older page, up to
+ *  a fixed number of them. The call of a nested subagent stays as long as its
+ *  rows, which only show in its card. */
+function dropExcessSubagentRows(
+    messages: DecryptedMessage[],
+    limit: number,
+    extraIds: ReadonlySet<string>
+): DecryptedMessage[] {
     let excess = messages.length - limit
     if (excess <= 0) return messages
+    const rows = messages.flatMap((message) => {
+        const subagentId = getSubagentCallId(message)
+        return subagentId ? [{ message, subagentId, ...getToolCallIds(message) }] : []
+    })
+    if (rows.length === 0) return messages
+
     const rowsLeft = new Map<string, number>()
-    for (const message of messages) {
-        const callId = getSubagentCallId(message)
-        if (callId) rowsLeft.set(callId, (rowsLeft.get(callId) ?? 0) + 1)
+    const callRow = new Map<string, typeof rows[number]>()
+    const resultRows = new Map<string, typeof rows>()
+    for (const row of rows) {
+        rowsLeft.set(row.subagentId, (rowsLeft.get(row.subagentId) ?? 0) + 1)
+        for (const id of row.calls) callRow.set(id, row)
+        for (const id of row.results) resultRows.set(id, [...(resultRows.get(id) ?? []), row])
     }
-    if (rowsLeft.size === 0) return messages
+
+    const dropped = new Set<DecryptedMessage>()
+    const droppedCalls = new Set<string>()
+    const hasRows = (row: typeof rows[number]) => row.calls.some((id) => rowsLeft.get(id))
+    const drop = (row: typeof rows[number]) => {
+        if (dropped.has(row.message)) return
+        dropped.add(row.message)
+        excess -= 1
+        rowsLeft.set(row.subagentId, (rowsLeft.get(row.subagentId) ?? 0) - 1)
+        for (const id of row.calls) droppedCalls.add(id)
+        // A result can sort before its call.
+        for (const result of row.calls.flatMap((id) => resultRows.get(id) ?? [])) {
+            if (result.results.every((id) => droppedCalls.has(id))) drop(result)
+        }
+        const nestedCall = callRow.get(row.subagentId)
+        if (nestedCall && !hasRows(nestedCall)) drop(nestedCall)
+    }
+
+    const withoutCall = rows.filter(({ results }) => results.length > 0 && !results.some((id) => callRow.has(id)))
+    for (const row of withoutCall.slice(MAX_RESULTS_WITHOUT_CALL)) drop(row)
 
     const share = Math.floor(limit / 2 / rowsLeft.size)
-    const droppedCalls = new Set<string>()
-    return messages.filter((message) => {
-        const callId = getSubagentCallId(message)
-        if (!callId) return true
-        const left = rowsLeft.get(callId) ?? 0
-        const { calls, results } = getToolCallIds(message)
-        const isExcess = results.length > 0
-            ? results.every((id) => droppedCalls.has(id))
-            : excess > 0 && left > share && !calls.some((id) => rowsLeft.has(id))
-        if (!isExcess) return true
-        for (const id of calls) droppedCalls.add(id)
-        rowsLeft.set(callId, left - 1)
-        excess -= 1
-        return false
-    })
+    for (const row of rows) {
+        if (excess <= 0) break
+        if (dropped.has(row.message) || row.results.length > 0 || hasRows(row)) continue
+        if (extraIds.has(row.message.id) || (rowsLeft.get(row.subagentId) ?? 0) > share) drop(row)
+    }
+    return messages.filter((message) => !dropped.has(message))
 }
 
 /** Pick the Agent/Task calls among `older` that started subagents with rows in
@@ -975,7 +1000,12 @@ function trimPreservingQueued(
     incoming: DecryptedMessage[],
     regularLimit: number,
     mode: 'append' | 'prepend',
-    loadedFrom: MessagePosition | null = null
+    options: {
+        loadedFrom?: MessagePosition | null
+        extraIds?: ReadonlySet<string>
+        onlyExtra?: boolean
+        keepSubagentRows?: boolean
+    } = {}
 ): {
     kept: DecryptedMessage[]
     dropped: DecryptedMessage[]
@@ -989,11 +1019,18 @@ function trimPreservingQueued(
     const nonQueued = messages.filter((message) => !queuedIds.has(message.id))
     const agentRuns = nonQueued.filter(isCodexAgentRunMessage)
     const limit = Math.max(0, regularLimit - queued.length)
-    const regular = dropExcessSubagentRows(
-        nonQueued.filter((message) => !isCodexAgentRunMessage(message)),
-        limit
+    const extraIds = options.extraIds ?? new Set<string>()
+    const regularRows = nonQueued.filter((message) => !isCodexAgentRunMessage(message))
+    const regular = options.keepSubagentRows
+        ? regularRows
+        : dropExcessSubagentRows(regularRows, limit, extraIds)
+    // Extra rows that are left belong together with others, so they don't count.
+    const extra = regular.filter((message) => extraIds.has(message.id)).length
+    const others = regular.length - extra
+    const regularTrim = returnSubagentCalls(
+        sliceForTrim(regular, extra + (options.onlyExtra ? others : Math.min(limit, others)), mode),
+        options.loadedFrom ?? null
     )
-    const regularTrim = returnSubagentCalls(sliceForTrim(regular, limit, mode), loadedFrom)
     const agentRunTrim = sliceForTrim(agentRuns, AGENT_RUN_WINDOW_SIZE, mode)
     const kept = mergeMessages([...regularTrim.kept, ...agentRunTrim.kept], queued)
     const calls = placeSubagentCalls(regularTrim.dropped, regularTrim.kept)
@@ -1061,6 +1098,8 @@ function mergeIntoWindow(
     options: {
         mode?: 'append' | 'prepend'
         regularLimit?: number
+        /** Rows that must not push out any others. */
+        extraIds?: ReadonlySet<string>
         advanceTailRevision?: boolean
     } = {}
 ): InternalState {
@@ -1076,10 +1115,18 @@ function mergeIntoWindow(
             // An older page in flight must still join the oldest loaded row.
             : previous.isLoadingMore ? merged.length : VISIBLE_WINDOW_SIZE
     )
-    const loadedFrom = mode === 'prepend'
-        ? readPosition(previous.oldestPositionAt, previous.oldestPositionSeq)
-        : null
-    const { kept, dropped, oldest: oldestKept, newest: contiguousNewest } = trimPreservingQueued(merged, regularLimit, mode, loadedFrom)
+    const { kept, dropped, oldest: oldestKept, newest: contiguousNewest } = trimPreservingQueued(merged, regularLimit, mode, {
+        loadedFrom: mode === 'prepend'
+            ? readPosition(previous.oldestPositionAt, previous.oldestPositionSeq)
+            : null,
+        extraIds: options.extraIds,
+        // Extra rows of earlier loads can take the window over its limit. That
+        // is no reason to cut off others when none came in.
+        onlyExtra: retainedIncoming.every((message) => options.extraIds?.has(message.id)),
+        // Once newer rows were cut off, later ones would leave a gap. So they
+        // are cut off as well, and get no room from subagent rows.
+        keepSubagentRows: mode === 'prepend' && previous.requiresLatestReset && options.advanceTailRevision
+    })
     const next = buildState(previous, {
         messages: kept,
         ...(options.advanceTailRevision
@@ -1995,35 +2042,39 @@ export function cancelTailSync(sessionId: string): void {
 
 /** A page that adds detail inside the cards of subagents, but no conversation. */
 function holdsOnlySubagentRows(messages: DecryptedMessage[]): boolean {
-    const retained = messages.filter(shouldRetainWindowMessage)
-    return retained.length > 0 && retained.every((message) => getSubagentCallId(message) !== null)
+    return messages.length > 0 && messages.every((message) => getSubagentCallId(message) !== null)
 }
 
-/** Fetch the page before a position, and read on until it brings conversation. */
+/** Fetch the page before a position, and read on until it brings conversation.
+ *  The rows of the pages without any come separately. */
 async function fetchPagesBefore(
     api: ApiClient,
     sessionId: string,
     before: MessagePosition,
     isCurrent: () => boolean
-): Promise<MessagesResponse> {
-    let response = await api.getMessages(sessionId, {
-        beforeAt: before.at,
-        beforeSeq: before.seq,
-        limit: PAGE_SIZE
-    })
-    for (let pages = 1; pages < MAX_PAGES_PER_LOAD; pages += 1) {
-        const next = pagePosition(response.page.nextBeforeAt, response.page.nextBeforeSeq)
-        if (!next || !response.page.hasMore || !isCurrent() || !holdsOnlySubagentRows(response.messages)) break
-        const older = await api.getMessages(sessionId, {
-            beforeAt: next.at,
-            beforeSeq: next.seq,
+): Promise<{ response: MessagesResponse; subagentRows: DecryptedMessage[] }> {
+    const fetchPage = async (position: MessagePosition): Promise<MessagesResponse> => {
+        const response = await api.getMessages(sessionId, {
+            beforeAt: position.at,
+            beforeSeq: position.seq,
             limit: PAGE_SIZE
         })
-        // The next load finds the new epoch and handles it.
-        if (older.page.epoch !== response.page.epoch) break
-        response = { ...older, messages: [...older.messages, ...response.messages] }
+        return { ...response, messages: response.messages.filter(shouldRetainWindowMessage) }
     }
-    return response
+    let response = await fetchPage(before)
+    let subagentRows: DecryptedMessage[] = []
+    for (let pages = 1; holdsOnlySubagentRows(response.messages); pages += 1) {
+        subagentRows = [...response.messages, ...subagentRows]
+        response = { ...response, messages: [] }
+        const next = pagePosition(response.page.nextBeforeAt, response.page.nextBeforeSeq)
+        if (pages === MAX_PAGES_PER_LOAD || !next || !response.page.hasMore || !isCurrent()) break
+        // The next load asks for this page first. It reports the error, or
+        // handles the rewritten history.
+        const older = await fetchPage(next).catch(() => null)
+        if (!older || isRewritten(response.page.epoch, older.page)) break
+        response = older
+    }
+    return { response, subagentRows }
 }
 
 export async function fetchOlderMessages(
@@ -2052,7 +2103,7 @@ export async function fetchOlderMessages(
     }))
 
     try {
-        const response = await fetchPagesBefore(api, sessionId, before, () => (
+        const { response, subagentRows } = await fetchPagesBefore(api, sessionId, before, () => (
             getState(sessionId).olderGeneration === generation
         ))
         if (getState(sessionId).olderGeneration !== generation) {
@@ -2087,12 +2138,12 @@ export async function fetchOlderMessages(
             const boundary = previous.hasMoreNewer
                 ? readPosition(previous.contextNewestAt, previous.contextNewestSeq)
                 : null
-            const responseRows = reconcilePageRows(
-                keepSubagentCallPlaces(previous, response.messages).filter(shouldRetainWindowMessage),
+            const loaded = reconcilePageRows(
+                keepSubagentCallPlaces(previous, [...response.messages, ...subagentRows]),
                 previous,
                 boundary
             )
-            addedRenderableCount = countNewRenderableMessages(previous, responseRows)
+            addedRenderableCount = countNewRenderableMessages(previous, loaded)
             const nextHistoryVersion = previous.historyVersion + 1
             if (options.onBeforeApply && !options.onBeforeApply(nextHistoryVersion)) {
                 applyRejected = true
@@ -2106,9 +2157,10 @@ export async function fetchOlderMessages(
                 oldestPositionAt: response.page.nextBeforeAt,
                 oldestPositionSeq: response.page.nextBeforeSeq
             })
-            const merged = mergeIntoWindow(extended, responseRows, {
+            const merged = mergeIntoWindow(extended, loaded, {
                 mode: 'prepend',
-                regularLimit: OLDER_LOAD_WINDOW_SIZE
+                regularLimit: OLDER_LOAD_WINDOW_SIZE,
+                extraIds: new Set(subagentRows.map((message) => message.id))
             })
             historyVersion = nextHistoryVersion
             // Cursor clamping and head preservation now happen inside
