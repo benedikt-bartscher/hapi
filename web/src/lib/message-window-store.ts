@@ -1702,6 +1702,12 @@ async function runTailSync(
             })
             if (!isCurrentTailSync(sessionId, generation)) return
 
+            if (getState(sessionId).epoch === null) {
+                // The reader returned to the tail of a trimmed window. Only the
+                // latest page may end its reset, even if they scroll up again.
+                return await runTailSync(sessionId, controller)
+            }
+
             if (response.page.epoch !== epoch && keepsReadRows(getState(sessionId), response.page)) {
                 // The hub resets for rows that were only stored late as well.
                 // The cursor still holds, and the latest page has those rows.
@@ -1739,9 +1745,8 @@ async function runTailSync(
                 // Rows that a live update changed since the request are newer.
                 const rows = withoutCancelled(response.messages, cancelledIds)
                     .filter(({ id }) => held.get(id) === requestBaseline.get(id))
-                const merged = mergeIntoWindow(previous, rows, {
-                    advanceTailRevision: true
-                })
+                // A live row can have trimmed the window during the request.
+                const merged = mergeRowsUpToForwardGap(previous, rows)
                 if (merged.requiresLatestReset) {
                     return buildState(merged, { epoch: response.page.epoch, warning: null })
                 }
