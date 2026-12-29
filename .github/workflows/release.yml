@@ -54,5 +54,5 @@ jobs:
               run: |
                   gh release create "${GITHUB_REF#refs/tags/}" \
                       --title "Release ${GITHUB_REF#refs/tags/}" \
-                      --notes "Upstream main plus tiann/hapi#3081, tiann/hapi#3181, tiann/hapi#3183, tiann/hapi#3184, tiann/hapi#3186, tiann/hapi#3189, tiann/hapi#3194, tiann/hapi#3195, tiann/hapi#3197 and tiann/hapi#3204. Linux only." \
+                      --notes "Upstream main plus tiann/hapi#3081, tiann/hapi#3181, tiann/hapi#3183, tiann/hapi#3184, tiann/hapi#3186, tiann/hapi#3189, tiann/hapi#3194, tiann/hapi#3195, tiann/hapi#3197, tiann/hapi#3204, tiann/hapi#3206 and tiann/hapi#3207. Linux only." \
                       cli/release-artifacts/*
